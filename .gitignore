@@ -1,0 +1,9 @@
+build/
+out/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.dylib
+*.nmvalhall
+.DS_Store
