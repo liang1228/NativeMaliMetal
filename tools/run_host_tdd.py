@@ -184,7 +184,7 @@ def main() -> int:
     dumps = out_dir / "dumps"
     if dumps.exists():
         shutil.rmtree(dumps)
-    for d in ("compiler", "cache", "csf", "runtime-cache", "runtime-pandecode", "snapopt-cache", "snapopt-pandecode", "v2-cache", "v2-pandecode", "v3-cache", "v3-pandecode"):
+    for d in ("compiler", "cache", "csf", "runtime-cache", "runtime-pandecode", "snapopt-cache", "snapopt-pandecode", "v2-cache", "v2-pandecode", "v3-cache", "v3-pandecode", "w29q-cache", "w29q-pandecode", "w30c-cache", "w30c-pandecode", "w30e-cache", "w30e-pandecode", "w30h-cache", "w30h-pandecode"):
         (dumps / d).mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
@@ -199,6 +199,10 @@ def main() -> int:
         ("test_snapopt_unit", SRC_ROOT / "bench/test_snapopt_unit.cpp", rt_o, True, [str(dumps / "snapopt-cache"), str(dumps / "snapopt-pandecode")], ["-DPAN_ARCH=13"]),
         ("test_metal_opt_v2", SRC_ROOT / "bench/test_metal_opt_v2.cpp", rt_o, True, [str(dumps / "v2-cache"), str(dumps / "v2-pandecode")], ["-DPAN_ARCH=13"]),
         ("test_metal_opt_v32", SRC_ROOT / "bench/test_metal_opt_v32.cpp", rt_o, True, [str(dumps / "v3-cache"), str(dumps / "v3-pandecode")], ["-DPAN_ARCH=13"]),
+        ("test_wave29q_mali_portrait", SRC_ROOT / "bench/test_wave29q_mali_portrait.cpp", rt_o, True, [str(dumps / "w29q-cache"), str(dumps / "w29q-pandecode")], ["-DPAN_ARCH=13"]),
+        ("test_wave30c_metal_smooth", SRC_ROOT / "bench/test_wave30c_metal_smooth.cpp", rt_o, True, [str(dumps / "w30c-cache"), str(dumps / "w30c-pandecode")], ["-DPAN_ARCH=13"]),
+        ("test_wave30e_metal_queue_sync", SRC_ROOT / "bench/test_wave30e_metal_queue_sync.cpp", rt_o, True, [str(dumps / "w30e-cache"), str(dumps / "w30e-pandecode")], ["-DPAN_ARCH=13"]),
+        ("test_wave30h_metal_opt", SRC_ROOT / "bench/test_wave30h_metal_opt.cpp", rt_o, True, [str(dumps / "w30h-cache"), str(dumps / "w30h-pandecode")], ["-DPAN_ARCH=13"]),
     ]
 
     results: dict[str, object] = {}

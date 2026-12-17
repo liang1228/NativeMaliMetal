@@ -234,6 +234,8 @@ struct NmYcbcrLockedPlanes {
     uint32_t plane1_bpr = 0u;
     uint32_t plane1_w = 0u;
     uint32_t plane1_h = 0u;
+    uint64_t plane0_avail_bytes = 0u; /* optional hard bound from IOSurfaceGetAllocSize */
+    uint64_t plane1_avail_bytes = 0u;
 };
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -584,11 +586,21 @@ inline bool nm_mali_ycbcr_convert_2plane_ex(const NmYcbcrFormatSpec &spec,
     const uint32_t stripes = (allow_parallel && uint64_t(eff_w) * eff_h >= kParallelMinPixels && eff_h >= 64u) ? 4u : 1u;
 
     if (spec.bit_depth == NmYcbcrBitDepth::Bits8) {
-        if (src.plane0_bpr < eff_w || dst_row_stride_bytes < eff_w * 4u) return false;
+        if (uint64_t(src.plane0_bpr) < uint64_t(eff_w) ||
+            uint64_t(dst_row_stride_bytes) < uint64_t(eff_w) * 4u) return false;
         const uint32_t need_cw = sub_x ? ((eff_w + 1u) >> 1u) : eff_w;
         const uint32_t cw = std::min(src.plane1_w, need_cw);
         const uint32_t ch = src.plane1_h;
-        if (cw == 0u || ch == 0u || src.plane1_bpr < cw * 2u) return false;
+        if (cw == 0u || ch == 0u || uint64_t(src.plane1_bpr) < uint64_t(cw) * 2u) return false;
+        const uint32_t max_cy = std::min(sub_y ? ((eff_h - 1u) >> 1u) : (eff_h - 1u), ch - 1u);
+        if (src.plane0_avail_bytes > 0u) {
+            const uint64_t p0_need = uint64_t(src.plane0_bpr) * uint64_t(eff_h - 1u) + uint64_t(eff_w);
+            if (p0_need > src.plane0_avail_bytes) return false;
+        }
+        if (src.plane1_avail_bytes > 0u) {
+            const uint64_t p1_need = uint64_t(src.plane1_bpr) * uint64_t(max_cy) + uint64_t(cw) * 2u;
+            if (p1_need > src.plane1_avail_bytes) return false;
+        }
 
         const NmYcbcrQ13Coeffs k = nm_mali_ycbcr_q13_coeffs(matrix, full_range);
         nm_mali_ycbcr_dispatch_stripes(eff_h, stripes, [&](uint32_t yb, uint32_t ye) {
@@ -600,11 +612,21 @@ inline bool nm_mali_ycbcr_convert_2plane_ex(const NmYcbcrFormatSpec &spec,
 
     /* 10-bit unpacked MSB-aligned in uint16_t ('x420'/'xf20'/'x422'/'xf22'/'x444'/'xf44') */
     const uint32_t dst_bpp = spec.sw_srgb_eotf ? 8u : 4u; /* RGBA16F vs RGB10A2_UNORM */
-    if (src.plane0_bpr < eff_w * 2u || dst_row_stride_bytes < eff_w * dst_bpp) return false;
+    if (uint64_t(src.plane0_bpr) < uint64_t(eff_w) * 2u ||
+        uint64_t(dst_row_stride_bytes) < uint64_t(eff_w) * dst_bpp) return false;
     const uint32_t need_cw = sub_x ? ((eff_w + 1u) >> 1u) : eff_w;
     const uint32_t cw = std::min(src.plane1_w, need_cw);
     const uint32_t ch = src.plane1_h;
-    if (cw == 0u || ch == 0u || src.plane1_bpr < cw * 4u) return false;
+    if (cw == 0u || ch == 0u || uint64_t(src.plane1_bpr) < uint64_t(cw) * 4u) return false;
+    const uint32_t max_cy = std::min(sub_y ? ((eff_h - 1u) >> 1u) : (eff_h - 1u), ch - 1u);
+    if (src.plane0_avail_bytes > 0u) {
+        const uint64_t p0_need = uint64_t(src.plane0_bpr) * uint64_t(eff_h - 1u) + uint64_t(eff_w) * 2u;
+        if (p0_need > src.plane0_avail_bytes) return false;
+    }
+    if (src.plane1_avail_bytes > 0u) {
+        const uint64_t p1_need = uint64_t(src.plane1_bpr) * uint64_t(max_cy) + uint64_t(cw) * 4u;
+        if (p1_need > src.plane1_avail_bytes) return false;
+    }
 
     const NmYcbcrFloatCoeffs fc = nm_mali_ycbcr_float_coeffs(matrix);
     const float y_off = full_range ? 0.0f : 64.0f;

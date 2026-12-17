@@ -11,6 +11,9 @@
 #include <cstring>
 #include <thread>
 #include <unordered_set>
+#if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#endif
 
 namespace nm::mali::rt {
 
@@ -408,6 +411,10 @@ std::shared_ptr<NmMaliBuffer> NmMaliHeap::new_buffer_at_offset(uint64_t length, 
 
 std::shared_ptr<NmMaliTexture> NmMaliHeap::new_texture(const NmTextureDescriptor &in_desc, std::string &err) {
     NmTextureDescriptor desc = normalize_tex_desc(in_desc);
+    if (desc.rotation != 0u) {
+        err = "heap.newTexture: non-IOSurface texture cannot use non-zero rotation";
+        return nullptr;
+    }
     if (desc.storage_mode == NmStorageMode::Shared && storage_mode_ == NmStorageMode::Private) {
         desc.storage_mode = NmStorageMode::Private;
     }
@@ -500,30 +507,61 @@ NmMaliBuffer::NmMaliBuffer(std::shared_ptr<NmMaliDevice> dev,
                            uint64_t logical_len,
                            uint64_t page_offset,
                            std::shared_ptr<NmMaliHeap> heap_owner,
-                           std::function<void()> deallocator)
+                           std::function<void()> deallocator,
+                           std::shared_ptr<NmSmallBufSlab> slab_owner,
+                           uint32_t slab_offset,
+                           uint8_t slab_class)
     : dev_(std::move(dev)),
       alloc_(alloc),
       logical_len_(logical_len),
       page_offset_(page_offset),
       heap_owner_(std::move(heap_owner)),
-      deallocator_(std::move(deallocator)) {
+      deallocator_(std::move(deallocator)),
+      slab_owner_(std::move(slab_owner)),
+      slab_offset_(slab_offset),
+      slab_class_(slab_class) {
     if (dev_ && alloc_.handle != 0u && !alloc_.external) {
         dev_->note_alloc_bytes(alloc_.size_bytes);
     }
 }
 
 NmMaliBuffer::~NmMaliBuffer() {
-    if (dev_ && alloc_.handle != 0u && !alloc_.external) {
+    if (slab_owner_) {
+        if (dev_) {
+            dev_->release_small_buf_slab_slot(slab_owner_, slab_offset_, slab_class_);
+        }
+        slab_owner_.reset();
+    } else if (dev_ && alloc_.handle != 0u && !alloc_.external) {
         dev_->note_free_bytes(alloc_.size_bytes);
         dev_->backend().free_bo(alloc_);
     }
     if (deallocator_) deallocator_();
 }
 
+const NmGpuAllocation &NmMaliBuffer::sync_allocation() const noexcept {
+    return slab_owner_ ? slab_owner_->bo : alloc_;
+}
+
+bool NmMaliBuffer::sync_cpu_to_gpu(uint64_t offset, uint64_t size) const {
+    if (!dev_ || size == 0u) return false;
+    const uint64_t limit = std::max(logical_len_, alloc_.size_bytes);
+    if (offset >= limit) return false;
+    const uint64_t clamped = std::min(size, limit - offset);
+    return dev_->backend().sync_cpu_to_gpu(sync_allocation(), bo_sync_offset() + offset, clamped);
+}
+
+bool NmMaliBuffer::sync_gpu_to_cpu(uint64_t offset, uint64_t size) const {
+    if (!dev_ || size == 0u) return false;
+    const uint64_t limit = std::max(logical_len_, alloc_.size_bytes);
+    if (offset >= limit) return false;
+    const uint64_t clamped = std::min(size, limit - offset);
+    return dev_->backend().sync_gpu_to_cpu(sync_allocation(), bo_sync_offset() + offset, clamped);
+}
+
 void NmMaliBuffer::did_modify_range(uint64_t offset, uint64_t size) {
     if (!dev_ || size == 0u || offset >= logical_len_) return;
-    uint64_t clamped = std::min(size, logical_len_ - offset);
-    (void)dev_->backend().sync_cpu_to_gpu(alloc_, page_offset_ + offset, clamped);
+    const uint64_t clamped = std::min(size, logical_len_ - offset);
+    (void)sync_cpu_to_gpu(offset, clamped);
 }
 
 std::shared_ptr<NmMaliTexture> NmMaliBuffer::new_texture_view(const NmTextureDescriptor &desc,
@@ -532,6 +570,10 @@ std::shared_ptr<NmMaliTexture> NmMaliBuffer::new_texture_view(const NmTextureDes
                                                               std::string &err) {
     if (desc.width == 0u || desc.height == 0u) {
         err = "newTextureWithDescriptor: zero texture dimensions";
+        return nullptr;
+    }
+    if (desc.rotation != 0u) {
+        err = "newTextureWithDescriptor: buffer texture cannot use non-zero rotation";
         return nullptr;
     }
     if (is_dual_plane_ds(desc.format)) {
@@ -543,11 +585,12 @@ std::shared_ptr<NmMaliTexture> NmMaliBuffer::new_texture_view(const NmTextureDes
         err = "newTextureWithDescriptor: unsupported pixel format";
         return nullptr;
     }
-    const uint32_t min_row = desc.width * bpp;
-    if (bytes_per_row < min_row) {
+    const uint64_t min_row64 = uint64_t(desc.width) * uint64_t(bpp);
+    if (min_row64 == 0u || min_row64 > UINT32_MAX || uint64_t(bytes_per_row) < min_row64) {
         err = "newTextureWithDescriptor: bytesPerRow smaller than width * bpp";
         return nullptr;
     }
+    const uint32_t min_row = static_cast<uint32_t>(min_row64);
     const uint64_t needed = (desc.height > 1u)
         ? (uint64_t(desc.height - 1u) * bytes_per_row + min_row)
         : uint64_t(min_row);
@@ -665,6 +708,16 @@ NmDescSlab::~NmDescSlab() {
     }
 }
 
+NmSmallBufSlab::~NmSmallBufSlab() {
+    if (backend && bo.handle != 0u) {
+        if (auto d = dev_weak.lock()) {
+            d->note_free_bytes(bo.size_bytes);
+        }
+        backend->free_bo(bo);
+        bo = {};
+    }
+}
+
 NmImportedIosurfaceBo::~NmImportedIosurfaceBo() {
     if (auto d = dev_weak.lock()) {
         if (iosurface_id != 0u) d->invalidate_iosurface_seed(iosurface_id);
@@ -693,7 +746,7 @@ NmMaliTexture::~NmMaliTexture() {
     bindless_slot_.store(0u, std::memory_order_release);
     bindless_guard_.release();
     if (owns_alloc_ && dev_ && alloc_.handle != 0u && !alloc_.external && !memoryless_) {
-        if (is_iosurface_) {
+        if (is_iosurface_ && !iosurf_bo_holder_ && !rot_phys_state_) {
             if (iosurface_id_ != 0u) dev_->invalidate_iosurface_seed(iosurface_id_);
             if (host_alias_va_ != 0u) dev_->forget_iosurface_alias(host_alias_va_);
         }
@@ -940,6 +993,9 @@ std::shared_ptr<NmMaliTexture> NmMaliTexture::new_texture_view(uint32_t pixel_fo
     if (shadow_host_ptr_) {
         view->set_shadow_host_surface(shadow_host_ptr_, shadow_host_bpr_, shadow_host_plane_bytes_);
     }
+    if (rot_phys_state_) {
+        view->set_rotated_phys_state(rot_phys_state_);
+    }
     if (is_iosurface_) {
         view->configure_iosurface(iosurface_id_, host_alias_va_, seed_reader_, is_scanout_);
     }
@@ -1085,61 +1141,347 @@ bool NmMaliTexture::sync_iosurface_if_dirty() {
     return true;
 }
 
+void NmMaliTexture::sync_iosurface_for_bindless_if_dirty() {
+    if (!is_iosurface_ || !dev_ || memoryless_ || alloc_.handle == 0u) return;
+    if (!sync_iosurface_if_dirty()) return;
+    if (host_alias_va_ != 0u && dev_->backend().backend_handles_iosurface_pre_sync()) {
+        const uint64_t alias = host_alias_va_;
+        (void)dev_->backend().sync_dirty_aliases(&alias, 1u);
+    }
+}
+
 void NmMaliTexture::mark_gpu_wrote_iosurface() {
     if (!is_iosurface_) return;
     if (dev_ && iosurface_id_ != 0u) {
         dev_->invalidate_iosurface_seed(iosurface_id_);
+        (void)dev_->bump_iosurface_gpu_write_gen(iosurface_id_);
     }
     if (seed_reader_) last_synced_seed_ = seed_reader_();
     has_synced_once_ = true;
 }
 
+bool NmMaliTexture::has_gpu_rot_backing() const {
+    return desc_.rotation != 0u && rot_phys_state_ && rot_phys_state_->phys_bo &&
+           rot_phys_state_->phys_bo->bo.gpu_va != 0u;
+}
+
+bool NmMaliTexture::needs_gpu_rot_in(bool &out_dirty_alias) {
+    out_dirty_alias = false;
+    if (!has_gpu_rot_backing()) return false;
+    auto &st = *rot_phys_state_;
+    const uint32_t cur_seed = seed_reader_ ? seed_reader_() : 0u;
+    const uint64_t cur_gen = (dev_ && iosurface_id_ != 0u) ? dev_->get_iosurface_gpu_write_gen(iosurface_id_) : 0u;
+    const bool seed_changed = !st.has_gpu_written.load(std::memory_order_acquire) ||
+                              (seed_reader_ && cur_seed != st.last_gpu_written_seed.load(std::memory_order_acquire));
+    const bool other_gpu_wrote = (cur_gen != 0u && cur_gen != st.last_gpu_write_gen.load(std::memory_order_acquire));
+    if (!st.needs_in.load(std::memory_order_acquire) && !seed_changed && !other_gpu_wrote) {
+        return false;
+    }
+    if (seed_changed) {
+        out_dirty_alias = sync_iosurface_if_dirty();
+    }
+    return true;
+}
+
+void NmMaliTexture::mark_gpu_rot_synced_in() {
+    if (!rot_phys_state_) return;
+    rot_phys_state_->needs_in.store(false, std::memory_order_release);
+    if (seed_reader_) {
+        rot_phys_state_->last_gpu_written_seed.store(seed_reader_(), std::memory_order_release);
+    }
+    if (dev_ && iosurface_id_ != 0u) {
+        rot_phys_state_->last_gpu_write_gen.store(dev_->get_iosurface_gpu_write_gen(iosurface_id_),
+                                                  std::memory_order_release);
+    }
+    rot_phys_state_->has_gpu_written.store(true, std::memory_order_release);
+}
+
+void NmMaliTexture::mark_gpu_rot_written() {
+    if (!is_iosurface_) return;
+    uint64_t gen = 0u;
+    if (dev_ && iosurface_id_ != 0u) {
+        dev_->invalidate_iosurface_seed(iosurface_id_);
+        gen = dev_->bump_iosurface_gpu_write_gen(iosurface_id_);
+    }
+    const uint32_t cur_seed = seed_reader_ ? seed_reader_() : 0u;
+    last_synced_seed_ = cur_seed;
+    has_synced_once_ = true;
+    if (rot_phys_state_) {
+        rot_phys_state_->last_gpu_written_seed.store(cur_seed, std::memory_order_release);
+        rot_phys_state_->last_gpu_write_gen.store(gen, std::memory_order_release);
+        rot_phys_state_->has_gpu_written.store(true, std::memory_order_release);
+        rot_phys_state_->needs_in.store(false, std::memory_order_release);
+    }
+}
+
+namespace {
+
+/* Wave 2.9q: Cache-tiled, strictly bounds-checked CPU rotation transfer between physical IOSurface
+ * (phys_w x phys_h, stride host_bpr, bound host_avail) and logical shadow BO (tex_w x tex_h, stride
+ * bo_bpr, bound bo_avail). Exact pixel bijection matching QuartzCore 24A446 & nm_rot_2d_u32! */
+void cpu_copy_rotated_surface(uint8_t rotation,
+                              bool to_phys,
+                              uint32_t tex_w,
+                              uint32_t tex_h,
+                              uint32_t bpp,
+                              uint8_t *bo_base,
+                              uint32_t bo_bpr,
+                              uint64_t bo_avail,
+                              uint8_t *host_base,
+                              uint32_t host_bpr,
+                              uint64_t host_avail) noexcept {
+    if (!bo_base || !host_base || tex_w == 0u || tex_h == 0u || bpp == 0u ||
+        bo_bpr == 0u || host_bpr == 0u) {
+        return;
+    }
+    const bool transposed = (rotation == 1u || rotation == 3u);
+    const uint32_t phys_w = transposed ? tex_h : tex_w;
+    const uint32_t phys_h = transposed ? tex_w : tex_h;
+    const uint64_t bo_row_bytes = uint64_t(tex_w) * bpp;
+    const uint64_t phys_row_bytes = uint64_t(phys_w) * bpp;
+    if (uint64_t(bo_bpr) < bo_row_bytes || uint64_t(host_bpr) < phys_row_bytes) return;
+    const uint64_t bo_need = (tex_h > 1u ? uint64_t(bo_bpr) * (tex_h - 1u) : 0u) + bo_row_bytes;
+    const uint64_t phys_need = (phys_h > 1u ? uint64_t(host_bpr) * (phys_h - 1u) : 0u) + phys_row_bytes;
+    if (bo_need > bo_avail || phys_need > host_avail) return;
+
+    if (rotation == 2u) {
+        for (uint32_t sy = 0u; sy < phys_h; ++sy) {
+            const uint32_t ty = (tex_h - 1u) - sy;
+            uint8_t *hrow = host_base + uint64_t(sy) * host_bpr;
+            uint8_t *brow = bo_base + uint64_t(ty) * bo_bpr;
+            if (bpp == 4u) {
+                auto *hp = reinterpret_cast<uint32_t *>(hrow);
+                auto *bp = reinterpret_cast<uint32_t *>(brow);
+                if (to_phys) {
+                    for (uint32_t sx = 0u; sx < phys_w; ++sx) hp[sx] = bp[(tex_w - 1u) - sx];
+                } else {
+                    for (uint32_t sx = 0u; sx < phys_w; ++sx) bp[(tex_w - 1u) - sx] = hp[sx];
+                }
+            } else {
+                for (uint32_t sx = 0u; sx < phys_w; ++sx) {
+                    const uint32_t tx = (tex_w - 1u) - sx;
+                    if (to_phys) {
+                        std::memcpy(hrow + uint64_t(sx) * bpp, brow + uint64_t(tx) * bpp, bpp);
+                    } else {
+                        std::memcpy(brow + uint64_t(tx) * bpp, hrow + uint64_t(sx) * bpp, bpp);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    /* 16x16 cache-tiled transpose for rotation == 3 (QuartzCore Portrait) and rotation == 1 */
+    constexpr uint32_t kTile = 16u;
+    const bool rot3 = (rotation == 3u);
+    if (bpp == 4u) {
+        alignas(64) uint32_t tile[kTile][kTile];
+        if (to_phys) {
+            /* Sequential-read WC shadow BO (ty outer, tx inner) -> L1 tile -> sequential-write WB IOSurface! */
+            for (uint32_t ty0 = 0u; ty0 < tex_h; ty0 += kTile) {
+                const uint32_t th = std::min(kTile, tex_h - ty0);
+                for (uint32_t tx0 = 0u; tx0 < tex_w; tx0 += kTile) {
+                    const uint32_t tw = std::min(kTile, tex_w - tx0);
+                    for (uint32_t j = 0u; j < th; ++j) {
+                        const uint8_t *src_row = bo_base + uint64_t(ty0 + j) * bo_bpr + uint64_t(tx0) * 4u;
+                        std::memcpy(tile[j], src_row, size_t(tw) * 4u);
+                    }
+                    if (rot3) {
+                        /* phys[sy = (tex_w - 1) - tx][sx = ty] = tex[ty][tx] */
+                        for (uint32_t i = 0u; i < tw; ++i) {
+                            const uint32_t sy = (tex_w - 1u) - (tx0 + i);
+                            uint8_t *dst_row = host_base + uint64_t(sy) * host_bpr + uint64_t(ty0) * 4u;
+                            uint32_t out_row[kTile];
+                            for (uint32_t j = 0u; j < th; ++j) out_row[j] = tile[j][i];
+                            std::memcpy(dst_row, out_row, size_t(th) * 4u);
+                        }
+                    } else {
+                        /* rot1: phys[sy = tx][sx = (tex_h - 1) - ty] = tex[ty][tx] */
+                        for (uint32_t i = 0u; i < tw; ++i) {
+                            const uint32_t sy = tx0 + i;
+                            const uint32_t sx_start = (tex_h - 1u) - (ty0 + th - 1u);
+                            uint8_t *dst_row = host_base + uint64_t(sy) * host_bpr + uint64_t(sx_start) * 4u;
+                            uint32_t out_row[kTile];
+                            for (uint32_t j = 0u; j < th; ++j) out_row[j] = tile[(th - 1u) - j][i];
+                            std::memcpy(dst_row, out_row, size_t(th) * 4u);
+                        }
+                    }
+                }
+            }
+        } else {
+            /* Sequential-read WB IOSurface -> L1 tile -> sequential-write WC shadow BO! */
+            for (uint32_t sy0 = 0u; sy0 < phys_h; sy0 += kTile) {
+                const uint32_t sh = std::min(kTile, phys_h - sy0);
+                for (uint32_t sx0 = 0u; sx0 < phys_w; sx0 += kTile) {
+                    const uint32_t sw = std::min(kTile, phys_w - sx0);
+                    for (uint32_t j = 0u; j < sh; ++j) {
+                        const uint8_t *src_row = host_base + uint64_t(sy0 + j) * host_bpr + uint64_t(sx0) * 4u;
+                        std::memcpy(tile[j], src_row, size_t(sw) * 4u);
+                    }
+                    if (rot3) {
+                        /* tex[ty = sx][tx = (tex_w - 1) - sy] = phys[sy][sx] */
+                        const uint32_t tx_start = (tex_w - 1u) - (sy0 + sh - 1u);
+                        for (uint32_t i = 0u; i < sw; ++i) {
+                            const uint32_t ty = sx0 + i;
+                            uint8_t *dst_row = bo_base + uint64_t(ty) * bo_bpr + uint64_t(tx_start) * 4u;
+                            uint32_t out_row[kTile];
+                            for (uint32_t j = 0u; j < sh; ++j) out_row[j] = tile[(sh - 1u) - j][i];
+                            std::memcpy(dst_row, out_row, size_t(sh) * 4u);
+                        }
+                    } else {
+                        /* rot1: tex[ty = (tex_h - 1) - sx][tx = sy] = phys[sy][sx] */
+                        for (uint32_t i = 0u; i < sw; ++i) {
+                            const uint32_t ty = (tex_h - 1u) - (sx0 + i);
+                            uint8_t *dst_row = bo_base + uint64_t(ty) * bo_bpr + uint64_t(sy0) * 4u;
+                            uint32_t out_row[kTile];
+                            for (uint32_t j = 0u; j < sh; ++j) out_row[j] = tile[j][i];
+                            std::memcpy(dst_row, out_row, size_t(sh) * 4u);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    /* Generic bpp (1, 2, 8, 16 bytes/pixel) tiled transpose */
+    for (uint32_t sy0 = 0u; sy0 < phys_h; sy0 += kTile) {
+        const uint32_t sh = std::min(kTile, phys_h - sy0);
+        for (uint32_t sx0 = 0u; sx0 < phys_w; sx0 += kTile) {
+            const uint32_t sw = std::min(kTile, phys_w - sx0);
+            for (uint32_t j = 0u; j < sh; ++j) {
+                const uint32_t sy = sy0 + j;
+                for (uint32_t i = 0u; i < sw; ++i) {
+                    const uint32_t sx = sx0 + i;
+                    const uint32_t tx = rot3 ? ((tex_w - 1u) - sy) : sy;
+                    const uint32_t ty = rot3 ? sx : ((tex_h - 1u) - sx);
+                    uint8_t *hp = host_base + uint64_t(sy) * host_bpr + uint64_t(sx) * bpp;
+                    uint8_t *bp = bo_base + uint64_t(ty) * bo_bpr + uint64_t(tx) * bpp;
+                    if (to_phys) std::memcpy(hp, bp, bpp);
+                    else std::memcpy(bp, hp, bpp);
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
 void NmMaliTexture::sync_shadow_in() {
-    if (!is_shadow_alias_ || !alloc_.cpu_ptr) return;
+    if (!is_shadow_alias_ || !alloc_.cpu_ptr || primary_offset_ >= alloc_.size_bytes) return;
     const uint8_t *src = nullptr;
     uint32_t src_bpr = 0u;
+    uint64_t host_avail = 0u;
     if (backing_buf_ && backing_buf_->contents()) {
+        if (backing_buf_offset_ >= backing_buf_->length()) return;
         src = backing_buf_->contents() + backing_buf_offset_;
         src_bpr = backing_buf_row_stride_;
+        host_avail = backing_buf_->length() - backing_buf_offset_;
     } else if (shadow_host_ptr_) {
         src = shadow_host_ptr_;
         src_bpr = shadow_host_bpr_;
+        host_avail = shadow_host_plane_bytes_;
     } else {
         return;
     }
     const uint32_t bpp = primary_plane_bpp(desc_.format);
-    if (bpp == 0u || src_bpr == 0u) return;
-    const size_t row_bytes = std::min<size_t>(size_t(desc_.width) * bpp, src_bpr);
+    if (bpp == 0u || src_bpr == 0u || host_avail == 0u || row_stride_bytes_ == 0u) return;
+    const uint64_t bo_avail = alloc_.size_bytes - primary_offset_;
     uint8_t *dst = alloc_.cpu_ptr + primary_offset_;
-    for (uint32_t y = 0; y < desc_.height; ++y) {
-        std::memcpy(dst + size_t(y) * row_stride_bytes_,
-                    src + size_t(y) * src_bpr, row_bytes);
+
+    if (desc_.rotation != 0u) {
+        cpu_copy_rotated_surface(desc_.rotation, /*to_phys=*/false,
+                                 desc_.width, desc_.height, bpp,
+                                 dst, row_stride_bytes_, bo_avail,
+                                 const_cast<uint8_t *>(src), src_bpr, host_avail);
+        if (rot_phys_state_) rot_phys_state_->needs_in.store(false, std::memory_order_release);
+    } else {
+        const uint64_t row_bytes64 = std::min<uint64_t>(uint64_t(desc_.width) * bpp, uint64_t(src_bpr));
+        const uint64_t copy_bytes64 = std::min<uint64_t>(row_bytes64, uint64_t(row_stride_bytes_));
+        if (copy_bytes64 == 0u) return;
+        const size_t row_bytes = static_cast<size_t>(copy_bytes64);
+        for (uint32_t y = 0u; y < desc_.height; ++y) {
+            const uint64_t src_off = uint64_t(y) * src_bpr;
+            const uint64_t dst_off = uint64_t(y) * row_stride_bytes_;
+            if (src_off >= host_avail || dst_off >= bo_avail) break;
+            const size_t clamped = static_cast<size_t>(
+                std::min<uint64_t>(row_bytes, std::min<uint64_t>(host_avail - src_off, bo_avail - dst_off)));
+            if (clamped == 0u) break;
+            std::memcpy(dst + dst_off, src + src_off, clamped);
+        }
     }
-    (void)dev_->backend().sync_cpu_to_gpu(alloc_, primary_offset_, size_t(row_stride_bytes_) * desc_.height);
+    const uint64_t sync_bytes = std::min<uint64_t>(uint64_t(row_stride_bytes_) * desc_.height, bo_avail);
+    if (sync_bytes > 0u) {
+        (void)dev_->backend().sync_cpu_to_gpu(alloc_, primary_offset_, sync_bytes);
+    }
 }
 
 void NmMaliTexture::sync_shadow_out() {
-    if (!is_shadow_alias_ || !alloc_.cpu_ptr) return;
+    if (!is_shadow_alias_ || !alloc_.cpu_ptr || primary_offset_ >= alloc_.size_bytes) return;
     uint8_t *dst = nullptr;
     uint32_t dst_bpr = 0u;
+    uint64_t host_avail = 0u;
+    bool is_host_iosurf = false;
     if (backing_buf_ && backing_buf_->contents()) {
+        if (backing_buf_offset_ >= backing_buf_->length()) return;
         dst = backing_buf_->contents() + backing_buf_offset_;
         dst_bpr = backing_buf_row_stride_;
+        host_avail = backing_buf_->length() - backing_buf_offset_;
     } else if (shadow_host_ptr_) {
         dst = shadow_host_ptr_;
         dst_bpr = shadow_host_bpr_;
+        host_avail = shadow_host_plane_bytes_;
+        is_host_iosurf = true;
     } else {
         return;
     }
     const uint32_t bpp = primary_plane_bpp(desc_.format);
-    if (bpp == 0u || dst_bpr == 0u) return;
-    (void)dev_->backend().sync_gpu_to_cpu(alloc_, primary_offset_, size_t(row_stride_bytes_) * desc_.height);
-    const size_t row_bytes = std::min<size_t>(size_t(desc_.width) * bpp, dst_bpr);
-    const uint8_t *src = alloc_.cpu_ptr + primary_offset_;
-    for (uint32_t y = 0; y < desc_.height; ++y) {
-        std::memcpy(dst + size_t(y) * dst_bpr,
-                    src + size_t(y) * row_stride_bytes_, row_bytes);
+    if (bpp == 0u || dst_bpr == 0u || host_avail == 0u || row_stride_bytes_ == 0u) return;
+    const uint64_t bo_avail = alloc_.size_bytes - primary_offset_;
+    const uint64_t sync_bytes = std::min<uint64_t>(uint64_t(row_stride_bytes_) * desc_.height, bo_avail);
+    if (sync_bytes > 0u) {
+        (void)dev_->backend().sync_gpu_to_cpu(alloc_, primary_offset_, sync_bytes);
     }
+    uint8_t *src = alloc_.cpu_ptr + primary_offset_;
+    uint64_t written_span = 0u;
+
+    if (desc_.rotation != 0u) {
+        cpu_copy_rotated_surface(desc_.rotation, /*to_phys=*/true,
+                                 desc_.width, desc_.height, bpp,
+                                 src, row_stride_bytes_, bo_avail,
+                                 dst, dst_bpr, host_avail);
+        const bool transposed = (desc_.rotation == 1u || desc_.rotation == 3u);
+        const uint32_t phys_w = transposed ? desc_.height : desc_.width;
+        const uint32_t phys_h = transposed ? desc_.width : desc_.height;
+        written_span = std::min<uint64_t>(
+            host_avail,
+            (phys_h > 1u ? uint64_t(dst_bpr) * (phys_h - 1u) : 0u) + uint64_t(phys_w) * bpp);
+        if (rot_phys_state_) rot_phys_state_->needs_in.store(false, std::memory_order_release);
+    } else {
+        const uint64_t row_bytes64 = std::min<uint64_t>(uint64_t(desc_.width) * bpp, uint64_t(dst_bpr));
+        const uint64_t copy_bytes64 = std::min<uint64_t>(row_bytes64, uint64_t(row_stride_bytes_));
+        if (copy_bytes64 == 0u) return;
+        const size_t row_bytes = static_cast<size_t>(copy_bytes64);
+        for (uint32_t y = 0u; y < desc_.height; ++y) {
+            const uint64_t src_off = uint64_t(y) * row_stride_bytes_;
+            const uint64_t dst_off = uint64_t(y) * dst_bpr;
+            if (src_off >= bo_avail || dst_off >= host_avail) break;
+            const size_t clamped = static_cast<size_t>(
+                std::min<uint64_t>(row_bytes, std::min<uint64_t>(bo_avail - src_off, host_avail - dst_off)));
+            if (clamped == 0u) break;
+            std::memcpy(dst + dst_off, src + src_off, clamped);
+            written_span = std::max(written_span, dst_off + clamped);
+        }
+    }
+#if defined(__APPLE__)
+    /* On COHERENCY_NONE Mali / DPU RCH9, clean CPU WB lines to PoC after CPU shadow writeback! */
+    if (is_host_iosurf && written_span > 0u) {
+        sys_dcache_flush(dst, static_cast<size_t>(written_span));
+    }
+#else
+    (void)is_host_iosurf;
+    (void)written_span;
+#endif
 }
 
 bool NmMaliTexture::is_complete() const {
@@ -1167,7 +1509,7 @@ bool NmMaliTexture::replace_region_ex(uint32_t x, uint32_t y, uint32_t z,
     const uint32_t mip_w = std::max(1u, width() >> level);
     const uint32_t mip_h = std::max(1u, height() >> level);
     const uint32_t mip_d = (desc_.tex_dim == NM_MALI_CSF_TEX_3D) ? std::max(1u, depth() >> level) : 1u;
-    if (x + w > mip_w || y + h > mip_h || z + d > mip_d) return false;
+    if (x > mip_w || w > mip_w - x || y > mip_h || h > mip_h - y || z > mip_d || d > mip_d - z) return false;
 
     uint32_t bw = 1u, bh = 1u, bb = 0u;
     const uint32_t eff_fmt = is_dual_plane_ds(format())
@@ -1178,19 +1520,27 @@ bool NmMaliTexture::replace_region_ex(uint32_t x, uint32_t y, uint32_t z,
     const uint32_t by = y / bh;
     const uint32_t blocks_x = (w + bw - 1u) / bw;
     const uint32_t blocks_y = (h + bh - 1u) / bh;
-    const size_t copy_row_bytes = size_t(blocks_x) * bb;
+    const uint64_t copy_row_bytes64 = uint64_t(blocks_x) * bb;
+    if (copy_row_bytes64 == 0u || copy_row_bytes64 > UINT32_MAX) return false;
+    const size_t copy_row_bytes = static_cast<size_t>(copy_row_bytes64);
     const uint32_t eff_src_bpr = src_bytes_per_row ? src_bytes_per_row : static_cast<uint32_t>(copy_row_bytes);
     if (eff_src_bpr < copy_row_bytes) return false;
-    const uint32_t eff_src_bpi = src_bytes_per_image ? src_bytes_per_image : (eff_src_bpr * blocks_y);
+    const uint64_t eff_src_bpi = src_bytes_per_image ? uint64_t(src_bytes_per_image)
+                                                     : (uint64_t(eff_src_bpr) * blocks_y);
 
     const uint32_t dst_stride = mip_row_stride_bytes(level);
+    if (uint64_t(bx) * bb + copy_row_bytes64 > uint64_t(dst_stride)) return false;
     const uint8_t *sp_base = static_cast<const uint8_t *>(src);
     for (uint32_t zi = 0u; zi < d; ++zi) {
         const uint32_t eff_slice = (desc_.tex_dim == NM_MALI_CSF_TEX_3D) ? (z + zi) : slice;
         const uint64_t dst_off = mip_byte_offset(level, eff_slice);
+        const uint64_t last_end = dst_off + uint64_t(by + blocks_y - 1u) * dst_stride +
+                                  uint64_t(bx) * bb + copy_row_bytes64;
+        if (dst_off >= alloc_.size_bytes || last_end > alloc_.size_bytes) return false;
         uint8_t *dp = alloc_.cpu_ptr + dst_off;
-        const uint8_t *sp = sp_base + size_t(zi) * eff_src_bpi;
-        if (bx == 0u && copy_row_bytes == dst_stride && eff_src_bpr == dst_stride) {
+        const uint8_t *sp = sp_base + size_t(zi) * static_cast<size_t>(eff_src_bpi);
+        if (bx == 0u && copy_row_bytes == dst_stride && eff_src_bpr == dst_stride &&
+            dst_off + uint64_t(by + blocks_y) * dst_stride <= alloc_.size_bytes) {
             std::memcpy(dp + size_t(by) * dst_stride, sp, size_t(blocks_y) * dst_stride);
         } else {
             for (uint32_t r = 0u; r < blocks_y; ++r) {
@@ -1198,8 +1548,14 @@ bool NmMaliTexture::replace_region_ex(uint32_t x, uint32_t y, uint32_t z,
                             sp + size_t(r) * eff_src_bpr, copy_row_bytes);
             }
         }
-        (void)dev_->backend().sync_cpu_to_gpu(alloc_, dst_off + size_t(by) * dst_stride,
-                                              size_t(blocks_y) * dst_stride);
+        const uint64_t sync_start = dst_off + uint64_t(by) * dst_stride;
+        const uint64_t sync_len = std::min<uint64_t>(uint64_t(blocks_y) * dst_stride,
+                                                     alloc_.size_bytes - sync_start);
+        if (backing_buf_ && !is_shadow_alias_ && backing_buf_->is_slab_suballocated()) {
+            (void)backing_buf_->sync_cpu_to_gpu(sync_start, sync_len);
+        } else {
+            (void)dev_->backend().sync_cpu_to_gpu(alloc_, sync_start, sync_len);
+        }
     }
     if (is_shadow_alias_ && level == 0u && slice == 0u && z == 0u) sync_shadow_out();
     return true;
@@ -1221,7 +1577,7 @@ bool NmMaliTexture::get_bytes_ex(void *dst, uint32_t dst_bytes_per_row, uint32_t
     const uint32_t mip_w = std::max(1u, width() >> level);
     const uint32_t mip_h = std::max(1u, height() >> level);
     const uint32_t mip_d = (desc_.tex_dim == NM_MALI_CSF_TEX_3D) ? std::max(1u, depth() >> level) : 1u;
-    if (x + w > mip_w || y + h > mip_h || z + d > mip_d) return false;
+    if (x > mip_w || w > mip_w - x || y > mip_h || h > mip_h - y || z > mip_d || d > mip_d - z) return false;
 
     uint32_t bw = 1u, bh = 1u, bb = 0u;
     const uint32_t eff_fmt = is_dual_plane_ds(format())
@@ -1232,24 +1588,42 @@ bool NmMaliTexture::get_bytes_ex(void *dst, uint32_t dst_bytes_per_row, uint32_t
     const uint32_t by = y / bh;
     const uint32_t blocks_x = (w + bw - 1u) / bw;
     const uint32_t blocks_y = (h + bh - 1u) / bh;
-    const size_t copy_row_bytes = size_t(blocks_x) * bb;
+    const uint64_t copy_row_bytes64 = uint64_t(blocks_x) * bb;
+    if (copy_row_bytes64 == 0u || copy_row_bytes64 > UINT32_MAX) return false;
+    const size_t copy_row_bytes = static_cast<size_t>(copy_row_bytes64);
     const uint32_t eff_dst_bpr = dst_bytes_per_row ? dst_bytes_per_row : static_cast<uint32_t>(copy_row_bytes);
     if (eff_dst_bpr < copy_row_bytes) return false;
-    const uint32_t eff_dst_bpi = dst_bytes_per_image ? dst_bytes_per_image : (eff_dst_bpr * blocks_y);
+    const uint64_t eff_dst_bpi = dst_bytes_per_image ? uint64_t(dst_bytes_per_image)
+                                                     : (uint64_t(eff_dst_bpr) * blocks_y);
 
     const uint32_t src_stride = mip_row_stride_bytes(level);
+    if (uint64_t(bx) * bb + copy_row_bytes64 > uint64_t(src_stride)) return false;
     if (ycbcr_source_) (void)sync_ycbcr_if_dirty(false);
     /* Ensure any in-flight GPU work writing this texture finishes before CPU readback */
     wait_until_complete();
+    if (is_shadow_alias_ && rot_phys_state_ && rot_phys_state_->needs_in.load(std::memory_order_acquire) &&
+        level == 0u && slice == 0u && z == 0u) {
+        sync_shadow_in();
+    }
     uint8_t *dp_base = static_cast<uint8_t *>(dst);
     for (uint32_t zi = 0u; zi < d; ++zi) {
         const uint32_t eff_slice = (desc_.tex_dim == NM_MALI_CSF_TEX_3D) ? (z + zi) : slice;
         const uint64_t src_off = mip_byte_offset(level, eff_slice);
-        (void)dev_->backend().sync_gpu_to_cpu(alloc_, src_off + size_t(by) * src_stride,
-                                              size_t(blocks_y) * src_stride);
+        const uint64_t last_end = src_off + uint64_t(by + blocks_y - 1u) * src_stride +
+                                  uint64_t(bx) * bb + copy_row_bytes64;
+        if (src_off >= alloc_.size_bytes || last_end > alloc_.size_bytes) return false;
+        const uint64_t sync_start = src_off + uint64_t(by) * src_stride;
+        const uint64_t sync_len = std::min<uint64_t>(uint64_t(blocks_y) * src_stride,
+                                                     alloc_.size_bytes - sync_start);
+        if (backing_buf_ && !is_shadow_alias_ && backing_buf_->is_slab_suballocated()) {
+            (void)backing_buf_->sync_gpu_to_cpu(sync_start, sync_len);
+        } else {
+            (void)dev_->backend().sync_gpu_to_cpu(alloc_, sync_start, sync_len);
+        }
         const uint8_t *sp = alloc_.cpu_ptr + src_off;
-        uint8_t *dp = dp_base + size_t(zi) * eff_dst_bpi;
-        if (bx == 0u && copy_row_bytes == src_stride && eff_dst_bpr == src_stride) {
+        uint8_t *dp = dp_base + size_t(zi) * static_cast<size_t>(eff_dst_bpi);
+        if (bx == 0u && copy_row_bytes == src_stride && eff_dst_bpr == src_stride &&
+            src_off + uint64_t(by + blocks_y) * src_stride <= alloc_.size_bytes) {
             std::memcpy(dp, sp + size_t(by) * src_stride, size_t(blocks_y) * src_stride);
         } else {
             for (uint32_t r = 0u; r < blocks_y; ++r) {
@@ -1387,28 +1761,47 @@ void NmMaliComputeEncoder::set_pipeline(std::shared_ptr<NmMaliComputePipeline> p
 }
 
 void NmMaliComputeEncoder::set_buffer(std::shared_ptr<NmMaliBuffer> buf, uint64_t offset, uint32_t slot) {
-    inline_bufs_.erase(
-        std::remove_if(inline_bufs_.begin(), inline_bufs_.end(),
-                       [slot](const NmInlineBytesBinding &b) { return b.slot == slot; }),
-        inline_bufs_.end());
-    for (auto &b : bufs_) {
+    if (!inline_bufs_.empty()) {
+        inline_bufs_.erase(
+            std::remove_if(inline_bufs_.begin(), inline_bufs_.end(),
+                           [slot](const NmInlineBytesBinding &b) { return b.slot == slot; }),
+            inline_bufs_.end());
+    }
+    if (slot < kMaxBufSlots) {
+        buf_slots_[slot].buf = std::move(buf);
+        buf_slots_[slot].offset = offset;
+        if (buf_slots_[slot].buf) buf_mask_ |= (1u << slot);
+        else buf_mask_ &= ~(1u << slot);
+        return;
+    }
+    for (auto &b : buf_overflow_) {
         if (b.slot == slot) { b.buf = std::move(buf); b.offset = offset; return; }
     }
-    bufs_.push_back({slot, std::move(buf), offset});
+    buf_overflow_.push_back({slot, std::move(buf), offset});
 }
 
 void NmMaliComputeEncoder::set_buffer_offset(uint64_t offset, uint32_t slot) {
-    for (auto &b : bufs_) {
+    if (slot < kMaxBufSlots) {
+        if (buf_mask_ & (1u << slot)) buf_slots_[slot].offset = offset;
+        return;
+    }
+    for (auto &b : buf_overflow_) {
         if (b.slot == slot) { b.offset = offset; return; }
     }
 }
 
 void NmMaliComputeEncoder::set_bytes(const void *data, uint64_t length, uint32_t slot) {
     if (!data || length == 0u || length > 4096u) return;
-    bufs_.erase(
-        std::remove_if(bufs_.begin(), bufs_.end(),
-                       [slot](const BoundBuf &b) { return b.slot == slot; }),
-        bufs_.end());
+    if (slot < kMaxBufSlots) {
+        buf_slots_[slot].buf.reset();
+        buf_slots_[slot].offset = 0u;
+        buf_mask_ &= ~(1u << slot);
+    } else if (!buf_overflow_.empty()) {
+        buf_overflow_.erase(
+            std::remove_if(buf_overflow_.begin(), buf_overflow_.end(),
+                           [slot](const BoundBuf &b) { return b.slot == slot; }),
+            buf_overflow_.end());
+    }
     const uint8_t *p = static_cast<const uint8_t *>(data);
     for (auto &b : inline_bufs_) {
         if (b.slot == slot) { b.bytes.assign(p, p + length); return; }
@@ -1417,28 +1810,62 @@ void NmMaliComputeEncoder::set_bytes(const void *data, uint64_t length, uint32_t
 }
 
 void NmMaliComputeEncoder::set_texture(std::shared_ptr<NmMaliTexture> tex, uint32_t slot) {
-    if (!tex) {
-        texs_.erase(
-            std::remove_if(texs_.begin(), texs_.end(),
-                           [slot](const BoundTex &t) { return t.slot == slot; }),
-            texs_.end());
+    if (!tex_overflow_.empty()) {
+        if (!tex) {
+            tex_overflow_.erase(
+                std::remove_if(tex_overflow_.begin(), tex_overflow_.end(),
+                               [slot](const BoundTex &t) { return t.slot == slot; }),
+                tex_overflow_.end());
+            return;
+        }
+        for (auto &t : tex_overflow_) {
+            if (t.slot == slot) { t.tex = std::move(tex); return; }
+        }
+        tex_overflow_.push_back({slot, std::move(tex)});
         return;
     }
-    for (auto &t : texs_) {
-        if (t.slot == slot) { t.tex = std::move(tex); return; }
+    for (uint32_t i = 0u; i < tex_count_; ++i) {
+        if (tex_inline_[i].slot == slot) {
+            if (!tex) {
+                tex_inline_[i] = std::move(tex_inline_[tex_count_ - 1u]);
+                tex_inline_[tex_count_ - 1u].tex.reset();
+                --tex_count_;
+            } else {
+                tex_inline_[i].tex = std::move(tex);
+            }
+            return;
+        }
     }
-    texs_.push_back({slot, std::move(tex)});
+    if (!tex) return;
+    if (tex_count_ < kInlineTexCap) {
+        tex_inline_[tex_count_++] = {slot, std::move(tex)};
+        return;
+    }
+    tex_overflow_.reserve(kInlineTexCap + 4u);
+    for (uint32_t i = 0u; i < tex_count_; ++i) tex_overflow_.push_back(std::move(tex_inline_[i]));
+    tex_count_ = 0u;
+    tex_overflow_.push_back({slot, std::move(tex)});
 }
 
 void NmMaliComputeEncoder::set_sampler(std::shared_ptr<NmMaliSampler> smp, uint32_t slot) {
-    if (!smp) {
-        smps_.erase(
-            std::remove_if(smps_.begin(), smps_.end(),
-                           [slot](const BoundSmp &s) { return s.slot == slot; }),
-            smps_.end());
+    if (slot < kMaxSmpSlots) {
+        if (!smp) {
+            smp_slots_[slot].smp.reset();
+            smp_mask_ = static_cast<uint16_t>(smp_mask_ & ~(1u << slot));
+            return;
+        }
+        smp_slots_[slot] = {std::move(smp), false, 0.0f, 31.0f};
+        smp_mask_ = static_cast<uint16_t>(smp_mask_ | (1u << slot));
         return;
     }
-    for (auto &s : smps_) {
+    if (!smp) {
+        smp_overflow_.erase(
+            std::remove_if(smp_overflow_.begin(), smp_overflow_.end(),
+                           [slot](const BoundSmp &s) { return s.slot == slot; }),
+            smp_overflow_.end());
+        return;
+    }
+    for (auto &s : smp_overflow_) {
         if (s.slot == slot) {
             s.smp = std::move(smp);
             s.has_lod_override = false;
@@ -1447,7 +1874,7 @@ void NmMaliComputeEncoder::set_sampler(std::shared_ptr<NmMaliSampler> smp, uint3
             return;
         }
     }
-    smps_.push_back({slot, std::move(smp), false, 0.0f, 31.0f});
+    smp_overflow_.push_back({slot, std::move(smp), false, 0.0f, 31.0f});
 }
 
 void NmMaliComputeEncoder::set_sampler(std::shared_ptr<NmMaliSampler> smp,
@@ -1456,7 +1883,12 @@ void NmMaliComputeEncoder::set_sampler(std::shared_ptr<NmMaliSampler> smp,
         set_sampler(nullptr, slot);
         return;
     }
-    for (auto &s : smps_) {
+    if (slot < kMaxSmpSlots) {
+        smp_slots_[slot] = {std::move(smp), true, lod_min_clamp, lod_max_clamp};
+        smp_mask_ = static_cast<uint16_t>(smp_mask_ | (1u << slot));
+        return;
+    }
+    for (auto &s : smp_overflow_) {
         if (s.slot == slot) {
             s.smp = std::move(smp);
             s.has_lod_override = true;
@@ -1465,7 +1897,7 @@ void NmMaliComputeEncoder::set_sampler(std::shared_ptr<NmMaliSampler> smp,
             return;
         }
     }
-    smps_.push_back({slot, std::move(smp), true, lod_min_clamp, lod_max_clamp});
+    smp_overflow_.push_back({slot, std::move(smp), true, lod_min_clamp, lod_max_clamp});
 }
 
 void NmMaliComputeEncoder::set_threadgroup_memory_length(uint32_t length, uint32_t slot) {
@@ -1498,10 +1930,80 @@ void NmMaliComputeEncoder::use_resource_buffer(std::shared_ptr<NmMaliBuffer> buf
 void NmMaliComputeEncoder::update_fence(std::shared_ptr<NmMaliFence> /*fence*/) {}
 void NmMaliComputeEncoder::wait_for_fence(std::shared_ptr<NmMaliFence> /*fence*/) {}
 
+void NmMaliComputeEncoder::populate_recorded_bindings_impl(void *op_ptr,
+                                                           bool first_piece,
+                                                           bool last_piece) const {
+    auto &op = *static_cast<NmMaliCommandBuffer::RecordedCompute *>(op_ptr);
+    if (!inline_bufs_.empty()) op.inline_buffers = inline_bufs_;
+    uint32_t bm = buf_mask_;
+    while (bm != 0u) {
+        const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(bm));
+        bm &= (bm - 1u);
+        const auto &bs = buf_slots_[slot];
+        if (!bs.buf || bs.offset >= bs.buf->length()) continue;
+        op.keep_bufs.push_back(bs.buf);
+        op.buffers.push_back({slot, bs.buf->gpu_va() + bs.offset, bs.buf->length() - bs.offset});
+    }
+    for (const auto &b : buf_overflow_) {
+        if (!b.buf || b.offset >= b.buf->length()) continue;
+        op.keep_bufs.push_back(b.buf);
+        op.buffers.push_back({b.slot, b.buf->gpu_va() + b.offset, b.buf->length() - b.offset});
+    }
+    for (const auto &ub : used_bufs_) {
+        if (ub) op.keep_bufs.push_back(ub);
+    }
+    const NmUploadedShaderBo *cs_sh = (pso_ && pso_->cs) ? pso_->cs.get() : nullptr;
+    const BoundTex *tex_arr = tex_overflow_.empty() ? tex_inline_ : tex_overflow_.data();
+    const uint32_t tex_n = tex_overflow_.empty() ? tex_count_ : static_cast<uint32_t>(tex_overflow_.size());
+    for (uint32_t ti = 0u; ti < tex_n; ++ti) {
+        const auto &t = tex_arr[ti];
+        if (!t.tex || t.tex->is_memoryless()) continue;
+        op.keep_texs.push_back(t.tex);
+        if (first_piece) {
+            if (t.tex->is_shadow_alias()) op.shadow_reads.push_back(t.tex);
+            if (t.tex->is_iosurface()) op.iosurface_reads.push_back(t.tex);
+        }
+        const bool shader_writes_slot = cs_sh && mask128_test(cs_sh->storage_tex_mask, t.slot);
+        if (last_piece && (t.tex->is_shader_write() || shader_writes_slot)) {
+            if (t.tex->is_shadow_alias()) op.shadow_writes.push_back(t.tex);
+            if (t.tex->is_iosurface()) op.iosurface_writes.push_back(t.tex);
+        }
+        op.textures.push_back(fill_shader_tex_binding(*t.tex, t.slot, cs_sh));
+    }
+    for (const auto &ut : used_texs_) {
+        if (!ut.tex || ut.tex->is_memoryless()) continue;
+        op.keep_texs.push_back(ut.tex);
+        if (first_piece && ut.read) {
+            if (ut.tex->is_shadow_alias()) op.shadow_reads.push_back(ut.tex);
+            if (ut.tex->is_iosurface()) op.iosurface_reads.push_back(ut.tex);
+        }
+        if (last_piece && ut.write) {
+            if (ut.tex->is_shadow_alias()) op.shadow_writes.push_back(ut.tex);
+            if (ut.tex->is_iosurface()) op.iosurface_writes.push_back(ut.tex);
+        }
+    }
+    uint32_t sm = smp_mask_;
+    while (sm != 0u) {
+        const uint32_t slot = static_cast<uint32_t>(__builtin_ctz(sm));
+        sm &= (sm - 1u);
+        const auto &ss = smp_slots_[slot];
+        if (!ss.smp) continue;
+        op.samplers.push_back(make_csf_sampler_binding_lod(
+            slot, ss.smp->desc, ss.has_lod_override, ss.lod_min, ss.lod_max));
+    }
+    for (const auto &s : smp_overflow_) {
+        if (!s.smp) continue;
+        op.samplers.push_back(make_csf_sampler_binding_lod(
+            s.slot, s.smp->desc, s.has_lod_override, s.lod_min, s.lod_max));
+    }
+}
+
 void NmMaliComputeEncoder::dispatch_threadgroups(uint32_t gx, uint32_t gy, uint32_t gz,
                                                  uint32_t tgx, uint32_t tgy, uint32_t tgz) {
     if (ended_ || !pso_ || gx == 0u || gy == 0u || gz == 0u) return;
-    NmMaliCommandBuffer::RecordedCompute op{};
+    auto dev_ptr = cb_.device();
+    NmMaliCommandBuffer::RecordedCompute op = dev_ptr ? dev_ptr->acquire_recorded_compute()
+                                                      : NmMaliCommandBuffer::RecordedCompute{};
     op.pso = pso_;
     op.gx = gx; op.gy = gy; op.gz = gz;
     op.tgx = tgx; op.tgy = tgy; op.tgz = tgz;
@@ -1511,45 +2013,7 @@ void NmMaliComputeEncoder::dispatch_threadgroups(uint32_t gx, uint32_t gy, uint3
     }
     if (dyn_wls > 65536u) dyn_wls = 65536u;
     op.dynamic_wls_bytes = static_cast<uint32_t>(dyn_wls);
-    op.inline_buffers = inline_bufs_;
-    for (const auto &b : bufs_) {
-        if (!b.buf || b.offset >= b.buf->length()) continue;
-        op.keep_bufs.push_back(b.buf);
-        op.buffers.push_back({b.slot, b.buf->gpu_va() + b.offset, b.buf->length() - b.offset});
-    }
-    for (const auto &ub : used_bufs_) {
-        if (ub) op.keep_bufs.push_back(ub);
-    }
-    const NmUploadedShaderBo *cs_sh = (pso_ && pso_->cs) ? pso_->cs.get() : nullptr;
-    for (const auto &t : texs_) {
-        if (!t.tex || t.tex->is_memoryless()) continue;
-        op.keep_texs.push_back(t.tex);
-        if (t.tex->is_shadow_alias()) op.shadow_reads.push_back(t.tex);
-        if (t.tex->is_iosurface()) op.iosurface_reads.push_back(t.tex);
-        const bool shader_writes_slot = cs_sh && mask128_test(cs_sh->storage_tex_mask, t.slot);
-        if (t.tex->is_shader_write() || shader_writes_slot) {
-            if (t.tex->is_shadow_alias()) op.shadow_writes.push_back(t.tex);
-            if (t.tex->is_iosurface()) op.iosurface_writes.push_back(t.tex);
-        }
-        op.textures.push_back(fill_shader_tex_binding(*t.tex, t.slot, cs_sh));
-    }
-    for (const auto &ut : used_texs_) {
-        if (!ut.tex || ut.tex->is_memoryless()) continue;
-        op.keep_texs.push_back(ut.tex);
-        if (ut.read) {
-            if (ut.tex->is_shadow_alias()) op.shadow_reads.push_back(ut.tex);
-            if (ut.tex->is_iosurface()) op.iosurface_reads.push_back(ut.tex);
-        }
-        if (ut.write) {
-            if (ut.tex->is_shadow_alias()) op.shadow_writes.push_back(ut.tex);
-            if (ut.tex->is_iosurface()) op.iosurface_writes.push_back(ut.tex);
-        }
-    }
-    for (const auto &s : smps_) {
-        if (!s.smp) continue;
-        op.samplers.push_back(make_csf_sampler_binding_lod(
-            s.slot, s.smp->desc, s.has_lod_override, s.lod_min, s.lod_max));
-    }
+    populate_recorded_bindings_impl(&op, true, true);
     cb_.record_compute(std::move(op));
 }
 
@@ -1557,7 +2021,9 @@ void NmMaliComputeEncoder::dispatch_threadgroups_indirect(std::shared_ptr<NmMali
                                                           uint64_t indirect_offset,
                                                           uint32_t tgx, uint32_t tgy, uint32_t tgz) {
     if (ended_ || !pso_ || !indirect_buf || indirect_offset + 12u > indirect_buf->length()) return;
-    NmMaliCommandBuffer::RecordedCompute op{};
+    auto dev_ptr = cb_.device();
+    NmMaliCommandBuffer::RecordedCompute op = dev_ptr ? dev_ptr->acquire_recorded_compute()
+                                                      : NmMaliCommandBuffer::RecordedCompute{};
     op.pso = pso_;
     op.gx = 1u; op.gy = 1u; op.gz = 1u;
     op.tgx = tgx; op.tgy = tgy; op.tgz = tgz;
@@ -1571,45 +2037,7 @@ void NmMaliComputeEncoder::dispatch_threadgroups_indirect(std::shared_ptr<NmMali
     }
     if (dyn_wls > 65536u) dyn_wls = 65536u;
     op.dynamic_wls_bytes = static_cast<uint32_t>(dyn_wls);
-    op.inline_buffers = inline_bufs_;
-    for (const auto &b : bufs_) {
-        if (!b.buf || b.offset >= b.buf->length()) continue;
-        op.keep_bufs.push_back(b.buf);
-        op.buffers.push_back({b.slot, b.buf->gpu_va() + b.offset, b.buf->length() - b.offset});
-    }
-    for (const auto &ub : used_bufs_) {
-        if (ub) op.keep_bufs.push_back(ub);
-    }
-    const NmUploadedShaderBo *cs_sh = (pso_ && pso_->cs) ? pso_->cs.get() : nullptr;
-    for (const auto &t : texs_) {
-        if (!t.tex || t.tex->is_memoryless()) continue;
-        op.keep_texs.push_back(t.tex);
-        if (t.tex->is_shadow_alias()) op.shadow_reads.push_back(t.tex);
-        if (t.tex->is_iosurface()) op.iosurface_reads.push_back(t.tex);
-        const bool shader_writes_slot = cs_sh && mask128_test(cs_sh->storage_tex_mask, t.slot);
-        if (t.tex->is_shader_write() || shader_writes_slot) {
-            if (t.tex->is_shadow_alias()) op.shadow_writes.push_back(t.tex);
-            if (t.tex->is_iosurface()) op.iosurface_writes.push_back(t.tex);
-        }
-        op.textures.push_back(fill_shader_tex_binding(*t.tex, t.slot, cs_sh));
-    }
-    for (const auto &ut : used_texs_) {
-        if (!ut.tex || ut.tex->is_memoryless()) continue;
-        op.keep_texs.push_back(ut.tex);
-        if (ut.read) {
-            if (ut.tex->is_shadow_alias()) op.shadow_reads.push_back(ut.tex);
-            if (ut.tex->is_iosurface()) op.iosurface_reads.push_back(ut.tex);
-        }
-        if (ut.write) {
-            if (ut.tex->is_shadow_alias()) op.shadow_writes.push_back(ut.tex);
-            if (ut.tex->is_iosurface()) op.iosurface_writes.push_back(ut.tex);
-        }
-    }
-    for (const auto &s : smps_) {
-        if (!s.smp) continue;
-        op.samplers.push_back(make_csf_sampler_binding_lod(
-            s.slot, s.smp->desc, s.has_lod_override, s.lod_min, s.lod_max));
-    }
+    populate_recorded_bindings_impl(&op, true, true);
     cb_.record_compute(std::move(op));
 }
 
@@ -1633,12 +2061,13 @@ void NmMaliComputeEncoder::dispatch_threads(uint32_t tx, uint32_t ty, uint32_t t
         if (m.length > 0u) dyn_wls += align_up_u64(m.length, 16u);
     }
     if (dyn_wls > 65536u) dyn_wls = 65536u;
-    const NmUploadedShaderBo *cs_sh = pso_->cs ? pso_->cs.get() : nullptr;
+    auto dev_ptr = cb_.device();
 
     /* Emit 1..8 axis-aligned uniform CSF sub-grids inside ONE batch (skip_pre_flush on sibling pieces). */
     for (size_t pi = 0u; pi < pieces.size(); ++pi) {
         const auto &p = pieces[pi];
-        NmMaliCommandBuffer::RecordedCompute op{};
+        NmMaliCommandBuffer::RecordedCompute op = dev_ptr ? dev_ptr->acquire_recorded_compute()
+                                                          : NmMaliCommandBuffer::RecordedCompute{};
         op.pso = pso_;
         op.gx = p.grid_x; op.gy = p.grid_y; op.gz = p.grid_z;
         op.tgx = p.local_x; op.tgy = p.local_y; op.tgz = p.local_z;
@@ -1648,46 +2077,7 @@ void NmMaliComputeEncoder::dispatch_threads(uint32_t tx, uint32_t ty, uint32_t t
         op.tpg_x = p.threads_per_grid_x; op.tpg_y = p.threads_per_grid_y; op.tpg_z = p.threads_per_grid_z;
         op.skip_pre_flush = (pi > 0u);
         op.dynamic_wls_bytes = static_cast<uint32_t>(dyn_wls);
-        op.inline_buffers = inline_bufs_;
-        for (const auto &b : bufs_) {
-            if (!b.buf || b.offset >= b.buf->length()) continue;
-            op.keep_bufs.push_back(b.buf);
-            op.buffers.push_back({b.slot, b.buf->gpu_va() + b.offset, b.buf->length() - b.offset});
-        }
-        for (const auto &ub : used_bufs_) {
-            if (ub) op.keep_bufs.push_back(ub);
-        }
-        for (const auto &t : texs_) {
-            if (!t.tex || t.tex->is_memoryless()) continue;
-            op.keep_texs.push_back(t.tex);
-            if (pi == 0u) {
-                if (t.tex->is_shadow_alias()) op.shadow_reads.push_back(t.tex);
-                if (t.tex->is_iosurface()) op.iosurface_reads.push_back(t.tex);
-            }
-            const bool shader_writes_slot = cs_sh && mask128_test(cs_sh->storage_tex_mask, t.slot);
-            if (pi + 1u == pieces.size() && (t.tex->is_shader_write() || shader_writes_slot)) {
-                if (t.tex->is_shadow_alias()) op.shadow_writes.push_back(t.tex);
-                if (t.tex->is_iosurface()) op.iosurface_writes.push_back(t.tex);
-            }
-            op.textures.push_back(fill_shader_tex_binding(*t.tex, t.slot, cs_sh));
-        }
-        for (const auto &ut : used_texs_) {
-            if (!ut.tex || ut.tex->is_memoryless()) continue;
-            op.keep_texs.push_back(ut.tex);
-            if (pi == 0u && ut.read) {
-                if (ut.tex->is_shadow_alias()) op.shadow_reads.push_back(ut.tex);
-                if (ut.tex->is_iosurface()) op.iosurface_reads.push_back(ut.tex);
-            }
-            if (pi + 1u == pieces.size() && ut.write) {
-                if (ut.tex->is_shadow_alias()) op.shadow_writes.push_back(ut.tex);
-                if (ut.tex->is_iosurface()) op.iosurface_writes.push_back(ut.tex);
-            }
-        }
-        for (const auto &s : smps_) {
-            if (!s.smp) continue;
-            op.samplers.push_back(make_csf_sampler_binding_lod(
-                s.slot, s.smp->desc, s.has_lod_override, s.lod_min, s.lod_max));
-        }
+        populate_recorded_bindings_impl(&op, pi == 0u, pi + 1u == pieces.size());
         cb_.record_compute(std::move(op));
     }
 }
@@ -3156,11 +3546,13 @@ void NmMaliCommandBuffer::record_kernel_end() {
 }
 
 void NmMaliCommandBuffer::fire_scheduled_handlers() {
+    if (scheduled_fired_atomic_.load(std::memory_order_acquire)) return;
     std::vector<std::function<void(NmMaliCommandBuffer &)>> to_fire;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         if (scheduled_fired_) return;
         scheduled_fired_ = true;
+        scheduled_fired_atomic_.store(true, std::memory_order_release);
         if (status_.load(std::memory_order_acquire) < NmCommandBufferStatus::Scheduled) {
             status_.store(NmCommandBufferStatus::Scheduled, std::memory_order_release);
         }
@@ -3171,26 +3563,30 @@ void NmMaliCommandBuffer::fire_scheduled_handlers() {
         to_fire.swap(scheduled_handlers_);
     }
     state_cv_.notify_all();
-    const uint64_t done_t0 = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-    {
-        ActiveCbHandlerScope handler_scope(this);
-        for (auto &fn : to_fire) {
-            if (fn) fn(*this);
-        }
-    }
-    if (dev_) {
-        const uint64_t done_t1 = static_cast<uint64_t>(
+    if (!to_fire.empty()) {
+        const uint64_t done_t0 = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
-        dev_->note_cb_done_us(done_t1 - done_t0);
+        {
+            ActiveCbHandlerScope handler_scope(this);
+            for (auto &fn : to_fire) {
+                if (fn) fn(*this);
+            }
+        }
+        if (dev_) {
+            const uint64_t done_t1 = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            dev_->note_cb_done_us(done_t1 - done_t0);
+        }
     }
 }
 
 void NmMaliCommandBuffer::finish_with_status(NmCommandBufferStatus final_status, const std::string &err_msg) {
     /* Guarantee scheduled handlers ALWAYS run before completed handlers, even on Error! */
-    fire_scheduled_handlers();
+    if (!scheduled_fired_atomic_.load(std::memory_order_acquire)) {
+        fire_scheduled_handlers();
+    }
     std::vector<std::function<void(NmMaliCommandBuffer &)>> to_fire;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
@@ -3201,27 +3597,34 @@ void NmMaliCommandBuffer::finish_with_status(NmCommandBufferStatus final_status,
         status_.store(final_status, std::memory_order_release);
         to_fire.swap(completed_handlers_);
     }
-    const uint64_t done_t0 = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
-    {
-        ActiveCbHandlerScope handler_scope(this);
-        for (auto &fn : to_fire) {
-            if (fn) fn(*this);
-        }
-    }
-    if (dev_) {
-        const uint64_t done_t1 = static_cast<uint64_t>(
+    if (!to_fire.empty()) {
+        const uint64_t done_t0 = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
-        dev_->note_cb_done_us(done_t1 - done_t0);
+        {
+            ActiveCbHandlerScope handler_scope(this);
+            for (auto &fn : to_fire) {
+                if (fn) fn(*this);
+            }
+        }
+        if (dev_) {
+            const uint64_t done_t1 = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            dev_->note_cb_done_us(done_t1 - done_t0);
+        }
     }
-    /* Recycle RecordedRenderPass vector capacities back to device pool (dropping all strong refs
-     * BEFORE waking wait_until_completed() so bindless slot recycling is 100% deterministic!). */
+    if (final_status == NmCommandBufferStatus::Error && dev_) {
+        dev_->notify_cb_error(*this);
+    }
+    /* Recycle RecordedRenderPass & RecordedCompute vector capacities back to device pools
+     * (dropping all strong refs BEFORE waking wait_until_completed()!). */
     if (dev_) {
         for (auto &op : ops_) {
             if (op.kind == RecordedOp::Kind::RenderPass) {
                 dev_->recycle_recorded_rp(std::move(op.render_pass));
+            } else if (op.kind == RecordedOp::Kind::Compute) {
+                dev_->recycle_recorded_compute(std::move(op.compute));
             }
         }
     }
@@ -3253,13 +3656,17 @@ void NmMaliCommandBuffer::release_surface_uses() noexcept {
 
 void NmMaliCommandBuffer::collect_used_resources() {
     used_bo_handles_.clear();
+    used_buffer_vas_.clear();
     used_iosurface_ids_.clear();
     used_host_aliases_.clear();
     NmSmallHandleSet<uint64_t, 32u> seen_use_keys;
     std::vector<std::shared_ptr<NmMaliTexture::SurfaceUseHooks>> to_acquire;
 
     auto add_buf = [&](const std::shared_ptr<NmMaliBuffer> &b) {
-        if (b && b->allocation().handle != 0u) (void)used_bo_handles_.insert(b->allocation().handle);
+        if (b && b->allocation().handle != 0u) {
+            (void)used_bo_handles_.insert(b->allocation().handle);
+            if (b->gpu_va() != 0u) (void)used_buffer_vas_.insert(b->gpu_va());
+        }
     };
     auto add_tex = [&](const std::shared_ptr<NmMaliTexture> &t) {
         if (!t) return;
@@ -3433,6 +3840,12 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                     op.compute.dynamic_wls_bytes, &dummy_inst);
                 max_wls_bytes = std::max(max_wls_bytes, need_wls);
             }
+            for (const auto &t : op.compute.shadow_reads) {
+                if (t && t->has_gpu_rot_backing()) cur_seg_ops++;
+            }
+            for (const auto &t : op.compute.shadow_writes) {
+                if (t && t->has_gpu_rot_backing()) cur_seg_ops++;
+            }
             for (const auto &t : op.compute.iosurface_writes) {
                 if (t && t->is_scanout()) push_unique_alias(scanout_aliases, t->host_alias_va());
             }
@@ -3440,6 +3853,14 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
             if (!op.render_pass.draws.empty() || pass_has_clear_or_resolve(op.render_pass.pass)) has_any_render = true;
             for (const auto &ca : op.render_pass.pass.colors) {
                 if (ca.y_invert || ca.resolve_y_invert) cur_seg_ops += 2u;
+                if (ca.texture && ca.texture->has_gpu_rot_backing()) cur_seg_ops += 2u;
+                if (ca.resolve_texture && ca.resolve_texture->has_gpu_rot_backing()) cur_seg_ops += 2u;
+            }
+            for (const auto &t : op.render_pass.shadow_reads) {
+                if (t && t->has_gpu_rot_backing()) cur_seg_ops++;
+            }
+            for (const auto &t : op.render_pass.shadow_writes) {
+                if (t && t->has_gpu_rot_backing()) cur_seg_ops++;
             }
             cur_seg_draws += op.render_pass.draws.size();
             for (const auto &d : op.render_pass.draws) {
@@ -3458,7 +3879,10 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
     max_seg_draws = std::max(max_seg_draws, cur_seg_draws);
     max_seg_ops = std::max(max_seg_ops, cur_seg_ops);
 
-    auto q_locked = active_q ? active_q : queue_state_.lock();
+    /* Wave 3.0e A2: run_sync (active_q == nullptr) must NEVER touch queue-owned
+     * arena/scratch BOs because the queue worker thread may still be executing
+     * an in-flight GPU batch from arena_bo (concurrent free_bo -> VM_UNMAP L3 fault). */
+    auto q_locked = active_q;
 
     uint64_t tls_gpu_va = 0u;
     std::shared_ptr<NmGpuScratchBo> tls_scratch_ref;
@@ -3550,7 +3974,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
     NmGpuAllocation *arena_bo_ptr = nullptr;
     if (q_locked) {
         arena_bo_ptr = q_locked->ensure_arena_bo_on_worker(arena_bytes);
-    } else if (dev_->alloc_bo_with_oom_retry(arena_bytes, 4096u, false, temp_arena_bo)) {
+    } else if (dev_->alloc_bo_uninit_with_oom_retry(arena_bytes, 4096u, temp_arena_bo)) {
         arena_bo_ptr = &temp_arena_bo;
     }
     if (!arena_bo_ptr || !arena_bo_ptr->handle) {
@@ -3559,11 +3983,40 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
     }
     const NmGpuAllocation &arena_bo = *arena_bo_ptr;
 
+    /* Wave 3.0c P1-2: assemble CSF streams & descriptors in cached WB RAM, then burst-copy
+     * [dirty_start, dirty_end) sequentially into WC arena_bo right before submit! */
+    std::vector<uint8_t> temp_arena_shadow;
+    uint8_t *arena_stage_cpu = arena_bo.cpu_ptr;
+    if (arena_bo.cpu_ptr != nullptr && arena_bo.size_bytes > 0u) {
+        if (q_locked) {
+            if (q_locked->arena_shadow_buf.size() < arena_bo.size_bytes) {
+                q_locked->arena_shadow_buf.resize(static_cast<size_t>(arena_bo.size_bytes));
+            }
+            arena_stage_cpu = q_locked->arena_shadow_buf.data();
+        } else {
+            temp_arena_shadow.resize(static_cast<size_t>(arena_bo.size_bytes));
+            arena_stage_cpu = temp_arena_shadow.data();
+        }
+    }
+
     NmMaliGpuArena arena{};
-    if (nm_mali_arena_init(&arena, arena_bo.cpu_ptr, arena_bo.gpu_va, arena_bo.size_bytes) != NM_MALI_CSF_OK) {
+    if (nm_mali_arena_init(&arena, arena_stage_cpu, arena_bo.gpu_va, arena_bo.size_bytes) != NM_MALI_CSF_OK) {
         finish_with_status(NmCommandBufferStatus::Error, "commandBuffer: arena init failed");
         return;
     }
+
+    auto flush_arena_to_gpu = [&]() {
+        if (arena.dirty_end > arena.dirty_start) {
+            const uint64_t dirty_off = arena.dirty_start;
+            const uint64_t dirty_len = arena.dirty_end - arena.dirty_start;
+            if (arena.cpu_base != arena_bo.cpu_ptr && arena_bo.cpu_ptr != nullptr) {
+                std::memcpy(static_cast<uint8_t *>(arena_bo.cpu_ptr) + dirty_off,
+                            static_cast<const uint8_t *>(arena.cpu_base) + dirty_off,
+                            static_cast<size_t>(dirty_len));
+            }
+            (void)be.sync_cpu_to_gpu(arena_bo, dirty_off, dirty_len);
+        }
+    };
 
     /* Wrap scanout-writing command buffer with XringMaliCsf DPU RCH9 scanout fence */
     struct ScanoutFenceGuard {
@@ -3592,7 +4045,6 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
         }
     }
 
-    record_kernel_end();
     fire_scheduled_handlers();
 
     /* Shared helpers to build CSF ComputeDispatch and RenderPass descriptors into arena */
@@ -3609,7 +4061,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                 err_out = "compute: invalid indirect dispatch buffer";
                 return false;
             }
-            (void)be.sync_gpu_to_cpu(c.indirect_buf->allocation(), c.indirect_offset, 12u);
+            (void)c.indirect_buf->sync_gpu_to_cpu(c.indirect_offset, 12u);
             uint32_t args[3] = {0u, 0u, 0u};
             std::memcpy(args, c.indirect_buf->contents() + c.indirect_offset, sizeof(args));
             dev_->note_indirect_dispatch();
@@ -3831,7 +4283,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                     err_out = "render: invalid indirect draw buffer";
                     return false;
                 }
-                (void)be.sync_gpu_to_cpu(d.indirect_buf->allocation(), d.indirect_offset, need);
+                (void)d.indirect_buf->sync_gpu_to_cpu(d.indirect_offset, need);
                 uint32_t args[5] = {0u, 0u, 0u, 0u, 0u};
                 std::memcpy(args, d.indirect_buf->contents() + d.indirect_offset, static_cast<size_t>(need));
                 dev_->note_indirect_draw();
@@ -4140,6 +4592,81 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
         return true;
     };
 
+    auto build_rot_op = [&](const NmMaliTexture &tex,
+                            bool to_phys,
+                            std::vector<NmMaliCsfBufferBinding> &bufs,
+                            NmMaliCsfComputeDispatch &disp,
+                            std::shared_ptr<NmMaliComputePipeline> &out_pso_keep,
+                            bool &out_skipped,
+                            std::string &err_out) -> bool {
+        out_skipped = false;
+        if (!tex.has_gpu_rot_backing()) {
+            out_skipped = true;
+            return true;
+        }
+        const auto &st = *tex.rotated_phys_state();
+        const uint32_t bpp = primary_plane_bpp(tex.base_format());
+        if (bpp != 4u || (tex.row_stride_bytes() & 3u) != 0u || (st.phys_bpr & 3u) != 0u) {
+            out_skipped = true;
+            return true;
+        }
+        const uint64_t shadow_va = tex.primary_gpu_va();
+        const uint64_t phys_va = st.phys_bo->bo.gpu_va + st.phys_plane_offset;
+        if (shadow_va == 0u || phys_va == 0u || (shadow_va & 3ULL) != 0ULL || (phys_va & 3ULL) != 0ULL) {
+            out_skipped = true;
+            return true;
+        }
+        const uint64_t shadow_avail = (tex.allocated_bytes() > tex.primary_byte_offset())
+                                          ? (tex.allocated_bytes() - tex.primary_byte_offset())
+                                          : 0u;
+        const uint64_t phys_avail = st.phys_avail_bytes;
+        const uint64_t src_bytes = to_phys ? shadow_avail : phys_avail;
+        const uint64_t dst_bytes = to_phys ? phys_avail : shadow_avail;
+        const uint32_t src_max_elems = static_cast<uint32_t>(std::min<uint64_t>(src_bytes / 4u, UINT32_MAX));
+
+        blit_kernels::NmBlitRot2DParams prm{};
+        if (!blit_kernels::nm_mali_make_rot_2d_params(
+                tex.rotation(), to_phys,
+                tex.width(), tex.height(), tex.row_stride_bytes() / 4u,
+                st.phys_w, st.phys_h, st.phys_bpr / 4u,
+                src_max_elems, prm)) {
+            err_out = "rot2d: invalid rotated IOSurface dimensions";
+            return false;
+        }
+        const uint64_t dst_need_bytes =
+            (prm.dst_h > 1u ? uint64_t(prm.dst_stride) * 4u * (prm.dst_h - 1u) : 0u) + uint64_t(prm.dst_w) * 4u;
+        if (dst_need_bytes > dst_bytes) {
+            err_out = "rot2d: destination buffer smaller than rotated extent";
+            return false;
+        }
+        auto pso = dev_->get_rot_2d_u32_pso(err_out);
+        if (!pso || !pso->cs) {
+            if (err_out.empty()) err_out = "rot2d: failed to compile 2D rotate compute pipeline";
+            return false;
+        }
+        out_pso_keep = pso;
+        uint64_t prm_va = 0u;
+        if (nm_mali_arena_upload(&arena, &prm, sizeof(prm), 64u, &prm_va) != NM_MALI_CSF_OK) {
+            err_out = "rot2d: failed to upload params into arena";
+            return false;
+        }
+        bufs.clear();
+        bufs.push_back(NmMaliCsfBufferBinding{0u, to_phys ? shadow_va : phys_va, src_bytes});
+        bufs.push_back(NmMaliCsfBufferBinding{1u, to_phys ? phys_va : shadow_va, dst_bytes});
+        bufs.push_back(NmMaliCsfBufferBinding{2u, prm_va, sizeof(prm)});
+        disp = {};
+        disp.shader = &pso->cs->desc;
+        disp.bindings.buffers = bufs.data();
+        disp.bindings.buffer_count = static_cast<uint32_t>(bufs.size());
+        dev_->attach_bindless_tables(disp.bindings);
+        disp.grid_x = (prm.dst_w + 7u) / 8u;
+        disp.grid_y = (prm.dst_h + 7u) / 8u;
+        disp.grid_z = 1u;
+        disp.emit_scoreboard_init = true;
+        disp.tls_gpu_va = pso->cs->desc.tls_size_bytes ? tls_gpu_va : 0u;
+        return true;
+    };
+
     auto op_has_indirect = [](const RecordedOp &op) -> bool {
         if (op.kind == RecordedOp::Kind::Compute) return op.compute.is_indirect;
         if (op.kind == RecordedOp::Kind::RenderPass) {
@@ -4185,8 +4712,9 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
             nm_mali_arena_reset(&arena);
 
             NmSmallHandleSet<uint64_t, 32u> dirty_aliases;
-            NmMaliQueueState::WorkerBatchScratch local_scratch;
-            auto &ws = q_locked ? q_locked->batch_scratch : local_scratch;
+            std::unique_ptr<NmMaliQueueState::WorkerBatchScratch> local_scratch;
+            if (!q_locked) local_scratch = std::make_unique<NmMaliQueueState::WorkerBatchScratch>();
+            auto &ws = q_locked ? q_locked->batch_scratch : *local_scratch;
             ws.reset_for_segment();
             struct WsScopeGuard {
                 NmMaliQueueState::WorkerBatchScratch &s;
@@ -4202,13 +4730,58 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                 op_notes.reserve(seg_end - seg_begin);
             }
 
+            auto append_batch_rot = [&](const NmMaliTexture &tex, bool to_phys) -> bool {
+                if (ws.cs_bufs_used >= ws.cs_bufs_pool.size()) ws.cs_bufs_pool.emplace_back();
+                auto &rot_buf_slot = ws.cs_bufs_pool[ws.cs_bufs_used++];
+                rot_buf_slot.clear();
+                cs_disps.emplace_back();
+                std::shared_ptr<NmMaliComputePipeline> pso_keep;
+                bool skipped = false;
+                if (!build_rot_op(tex, to_phys, rot_buf_slot, cs_disps.back(),
+                                  pso_keep, skipped, run_err)) {
+                    --ws.cs_bufs_used;
+                    cs_disps.pop_back();
+                    return false;
+                }
+                if (skipped) {
+                    --ws.cs_bufs_used;
+                    cs_disps.pop_back();
+                    return true;
+                }
+                yflip_pso_refs.push_back(std::move(pso_keep));
+                NmMaliCsfBatchOp rbop{};
+                rbop.kind = NM_MALI_CSF_BATCH_COMPUTE;
+                rbop.u.compute = &cs_disps.back();
+                rbop.skip_pre_flush = false;
+                batch_ops.push_back(rbop);
+                op_notes.push_back({true, true, false, false, 0u, 0u, false, false});
+                dev_->note_rotated_gpu_blit();
+                return true;
+            };
+
             for (size_t s = seg_begin; s < seg_end; ++s) {
                 auto &op = ops_[s];
                 if (op.kind == RecordedOp::Kind::Compute) {
                     auto &c = op.compute;
-                    for (auto &t : c.shadow_reads) t->sync_shadow_in();
+                    for (auto &t : c.shadow_reads) {
+                        if (!t) continue;
+                        if (t->has_gpu_rot_backing()) {
+                            bool dirty = false;
+                            if (t->needs_gpu_rot_in(dirty)) {
+                                const bool first_reg = !t->is_scanout() && dev_->register_iosurface_alias_once(t->host_alias_va());
+                                if (dirty || first_reg) push_unique_alias(dirty_aliases, t->host_alias_va());
+                                if (!append_batch_rot(*t, /*to_phys=*/false)) {
+                                    finish_with_status(NmCommandBufferStatus::Error, run_err);
+                                    return;
+                                }
+                                t->mark_gpu_rot_synced_in();
+                            }
+                        } else {
+                            t->sync_shadow_in();
+                        }
+                    }
                     for (auto &t : c.iosurface_reads) {
-                        if (t) {
+                        if (t && !t->has_gpu_rot_backing()) {
                             const bool dirty = t->sync_iosurface_if_dirty();
                             const bool first_reg = !t->is_scanout() && dev_->register_iosurface_alias_once(t->host_alias_va());
                             if (dirty || first_reg) {
@@ -4243,14 +4816,38 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                     bop.skip_pre_flush = c.skip_pre_flush;
                     batch_ops.push_back(bop);
                     op_notes.push_back({true, c.is_blit, c.is_ds_single_plane_blit, false, 0u, 0u, false, false});
+                    for (auto &t : c.shadow_writes) {
+                        if (t && t->has_gpu_rot_backing()) {
+                            if (!append_batch_rot(*t, /*to_phys=*/true)) {
+                                finish_with_status(NmCommandBufferStatus::Error, run_err);
+                                return;
+                            }
+                        }
+                    }
                 } else {
                     auto &r = op.render_pass;
                     const bool has_clear = pass_has_clear_or_resolve(r.pass);
                     if (r.draws.empty() && !has_clear) continue;
 
-                    for (auto &t : r.shadow_reads) t->sync_shadow_in();
+                    for (auto &t : r.shadow_reads) {
+                        if (!t) continue;
+                        if (t->has_gpu_rot_backing()) {
+                            bool dirty = false;
+                            if (t->needs_gpu_rot_in(dirty)) {
+                                const bool first_reg = !t->is_scanout() && dev_->register_iosurface_alias_once(t->host_alias_va());
+                                if (dirty || first_reg) push_unique_alias(dirty_aliases, t->host_alias_va());
+                                if (!append_batch_rot(*t, /*to_phys=*/false)) {
+                                    finish_with_status(NmCommandBufferStatus::Error, run_err);
+                                    return;
+                                }
+                                t->mark_gpu_rot_synced_in();
+                            }
+                        } else {
+                            t->sync_shadow_in();
+                        }
+                    }
                     for (auto &t : r.iosurface_reads) {
-                        if (t) {
+                        if (t && !t->has_gpu_rot_backing()) {
                             const bool dirty = t->sync_iosurface_if_dirty();
                             const bool first_reg = !t->is_scanout() && dev_->register_iosurface_alias_once(t->host_alias_va());
                             if (dirty || first_reg) {
@@ -4260,15 +4857,31 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                     }
                     for (auto &ca : r.pass.colors) {
                         if (ca.load_existing && ca.texture) {
-                            if (ca.texture->is_shadow_alias()) {
-                                ca.texture->sync_shadow_in();
-                            }
-                            if (ca.texture->is_iosurface()) {
-                                const bool dirty = ca.texture->sync_iosurface_if_dirty();
-                                const bool first_reg = !ca.texture->is_scanout() &&
-                                                       dev_->register_iosurface_alias_once(ca.texture->host_alias_va());
-                                if (dirty || first_reg) {
-                                    push_unique_alias(dirty_aliases, ca.texture->host_alias_va());
+                            if (ca.texture->has_gpu_rot_backing()) {
+                                bool dirty = false;
+                                if (ca.texture->needs_gpu_rot_in(dirty)) {
+                                    const bool first_reg = !ca.texture->is_scanout() &&
+                                                           dev_->register_iosurface_alias_once(ca.texture->host_alias_va());
+                                    if (dirty || first_reg) {
+                                        push_unique_alias(dirty_aliases, ca.texture->host_alias_va());
+                                    }
+                                    if (!append_batch_rot(*ca.texture, /*to_phys=*/false)) {
+                                        finish_with_status(NmCommandBufferStatus::Error, run_err);
+                                        return;
+                                    }
+                                    ca.texture->mark_gpu_rot_synced_in();
+                                }
+                            } else {
+                                if (ca.texture->is_shadow_alias()) {
+                                    ca.texture->sync_shadow_in();
+                                }
+                                if (ca.texture->is_iosurface()) {
+                                    const bool dirty = ca.texture->sync_iosurface_if_dirty();
+                                    const bool first_reg = !ca.texture->is_scanout() &&
+                                                           dev_->register_iosurface_alias_once(ca.texture->host_alias_va());
+                                    if (dirty || first_reg) {
+                                        push_unique_alias(dirty_aliases, ca.texture->host_alias_va());
+                                    }
                                 }
                             }
                         }
@@ -4279,8 +4892,8 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                         }
                     }
                     if (r.pass.visibility_result_buffer) {
-                        const auto &oq_alloc = r.pass.visibility_result_buffer->allocation();
-                        (void)be.sync_cpu_to_gpu(oq_alloc, 0u, oq_alloc.size_bytes);
+                        const auto &oq_buf = r.pass.visibility_result_buffer;
+                        (void)oq_buf->sync_cpu_to_gpu(0u, oq_buf->allocation().size_bytes);
                     }
 
                     if (ws.rp_used >= ws.rp_draws_pool.size()) {
@@ -4369,6 +4982,32 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                             }
                         }
                     }
+                    /* Wave 2.9q post-pass GPU rotate blit: shadow_bo (2136x3200) -> physical IOSurface (3200x2136) */
+                    NmSmallHandleSet<const void *, 8u> rotated_out;
+                    for (const auto &ca : r.pass.colors) {
+                        if (ca.store_enable && ca.texture && ca.texture->has_gpu_rot_backing() &&
+                            rotated_out.insert(ca.texture.get())) {
+                            if (!append_batch_rot(*ca.texture, /*to_phys=*/true)) {
+                                finish_with_status(NmCommandBufferStatus::Error, run_err);
+                                return;
+                            }
+                        }
+                        if (ca.resolve_texture && ca.resolve_texture->has_gpu_rot_backing() &&
+                            rotated_out.insert(ca.resolve_texture.get())) {
+                            if (!append_batch_rot(*ca.resolve_texture, /*to_phys=*/true)) {
+                                finish_with_status(NmCommandBufferStatus::Error, run_err);
+                                return;
+                            }
+                        }
+                    }
+                    for (const auto &t : r.shadow_writes) {
+                        if (t && t->has_gpu_rot_backing() && rotated_out.insert(t.get())) {
+                            if (!append_batch_rot(*t, /*to_phys=*/true)) {
+                                finish_with_status(NmCommandBufferStatus::Error, run_err);
+                                return;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -4395,9 +5034,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                 finish_with_status(NmCommandBufferStatus::Error, msg);
                 return;
             }
-            if (arena.dirty_end > arena.dirty_start) {
-                (void)be.sync_cpu_to_gpu(arena_bo, arena.dirty_start, arena.dirty_end - arena.dirty_start);
-            }
+            flush_arena_to_gpu();
             {
                 const uint64_t ts0 = now_us_steady();
                 const bool sub_ok = be.submit_batch(arena, bout, run_err);
@@ -4412,24 +5049,30 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
             for (size_t s = seg_begin; s < seg_end; ++s) {
                 auto &op = ops_[s];
                 if (op.kind == RecordedOp::Kind::Compute) {
-                    for (auto &t : op.compute.shadow_writes) t->sync_shadow_out();
+                    for (auto &t : op.compute.shadow_writes) {
+                        if (t && !t->has_gpu_rot_backing()) t->sync_shadow_out();
+                    }
                     for (auto &t : op.compute.iosurface_writes) {
                         if (t) {
-                            t->mark_gpu_wrote_iosurface();
+                            if (t->has_gpu_rot_backing()) t->mark_gpu_rot_written();
+                            else t->mark_gpu_wrote_iosurface();
                             push_unique_alias(written_aliases, t->host_alias_va());
                         }
                     }
                 } else {
-                    for (auto &t : op.render_pass.shadow_writes) t->sync_shadow_out();
+                    for (auto &t : op.render_pass.shadow_writes) {
+                        if (t && !t->has_gpu_rot_backing()) t->sync_shadow_out();
+                    }
                     for (auto &t : op.render_pass.iosurface_writes) {
                         if (t) {
-                            t->mark_gpu_wrote_iosurface();
+                            if (t->has_gpu_rot_backing()) t->mark_gpu_rot_written();
+                            else t->mark_gpu_wrote_iosurface();
                             push_unique_alias(written_aliases, t->host_alias_va());
                         }
                     }
                     if (op.render_pass.pass.visibility_result_buffer) {
-                        const auto &oq_alloc = op.render_pass.pass.visibility_result_buffer->allocation();
-                        (void)be.sync_gpu_to_cpu(oq_alloc, 0u, oq_alloc.size_bytes);
+                        const auto &oq_buf = op.render_pass.pass.visibility_result_buffer;
+                        (void)oq_buf->sync_gpu_to_cpu(0u, oq_buf->allocation().size_bytes);
                     }
                 }
             }
@@ -4461,17 +5104,56 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
         for (size_t s = seg_begin; s < seg_end; ++s) {
             auto &op = ops_[s];
             nm_mali_arena_reset(&arena);
+            auto submit_legacy_rot = [&](const NmMaliTexture &tex, bool to_phys) -> bool {
+                nm_mali_arena_reset(&arena);
+                std::vector<NmMaliCsfBufferBinding> rbufs;
+                NmMaliCsfComputeDispatch rdisp{};
+                std::shared_ptr<NmMaliComputePipeline> pso_keep;
+                bool skipped = false;
+                if (!build_rot_op(tex, to_phys, rbufs, rdisp, pso_keep, skipped, run_err)) return false;
+                if (skipped) return true;
+                NmMaliCsfStreamOut rout{};
+                int32_t rrc = nm_mali_csf_emit_compute_cs(&arena, &hw, &rdisp, &rout);
+                if (rrc != NM_MALI_CSF_OK) {
+                    run_err = "rot2d: emit_compute_cs rc=" + std::to_string(rrc);
+                    return false;
+                }
+                flush_arena_to_gpu();
+                if (!be.submit_compute(arena, rout, run_err)) return false;
+                dev_->note_rotated_gpu_blit();
+                return true;
+            };
+
             if (op.kind == RecordedOp::Kind::Compute) {
                 auto &c = op.compute;
-                for (auto &t : c.shadow_reads) t->sync_shadow_in();
                 NmSmallHandleSet<uint64_t, 32u> dirty_aliases;
+                std::vector<std::shared_ptr<NmMaliTexture>> legacy_rot_in;
+                for (auto &t : c.shadow_reads) {
+                    if (!t) continue;
+                    if (t->has_gpu_rot_backing()) {
+                        bool dirty = false;
+                        if (t->needs_gpu_rot_in(dirty)) {
+                            if (dirty) push_unique_alias(dirty_aliases, t->host_alias_va());
+                            legacy_rot_in.push_back(t);
+                        }
+                    } else {
+                        t->sync_shadow_in();
+                    }
+                }
                 for (auto &t : c.iosurface_reads) {
-                    if (t && t->sync_iosurface_if_dirty()) {
+                    if (t && !t->has_gpu_rot_backing() && t->sync_iosurface_if_dirty()) {
                         push_unique_alias(dirty_aliases, t->host_alias_va());
                     }
                 }
                 if (!dirty_aliases.empty()) {
                     (void)be.sync_dirty_aliases(dirty_aliases.data(), static_cast<uint32_t>(dirty_aliases.size()));
+                }
+                for (auto &t : legacy_rot_in) {
+                    if (!submit_legacy_rot(*t, /*to_phys=*/false)) {
+                        finish_with_status(NmCommandBufferStatus::Error, run_err);
+                        return;
+                    }
+                    t->mark_gpu_rot_synced_in();
                 }
 
                 std::vector<NmMaliCsfBufferBinding> bufs;
@@ -4489,18 +5171,27 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                                        "compute: nm_mali_csf_emit_compute_cs failed rc=" + std::to_string(rc));
                     return;
                 }
-                if (arena.dirty_end > arena.dirty_start) {
-                    (void)be.sync_cpu_to_gpu(arena_bo, arena.dirty_start, arena.dirty_end - arena.dirty_start);
-                }
+                flush_arena_to_gpu();
                 if (!be.submit_compute(arena, cs_out, run_err)) {
                     finish_with_status(NmCommandBufferStatus::Error, run_err);
                     return;
                 }
-                for (auto &t : c.shadow_writes) t->sync_shadow_out();
+                for (auto &t : c.shadow_writes) {
+                    if (!t) continue;
+                    if (t->has_gpu_rot_backing()) {
+                        if (!submit_legacy_rot(*t, /*to_phys=*/true)) {
+                            finish_with_status(NmCommandBufferStatus::Error, run_err);
+                            return;
+                        }
+                    } else {
+                        t->sync_shadow_out();
+                    }
+                }
                 NmSmallHandleSet<uint64_t, 32u> written_aliases;
                 for (auto &t : c.iosurface_writes) {
                     if (t) {
-                        t->mark_gpu_wrote_iosurface();
+                        if (t->has_gpu_rot_backing()) t->mark_gpu_rot_written();
+                        else t->mark_gpu_wrote_iosurface();
                         push_unique_alias(written_aliases, t->host_alias_va());
                     }
                 }
@@ -4521,28 +5212,55 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                 if (!has_live_draw && !has_clear) continue;
 
                 NmSmallHandleSet<uint64_t, 32u> dirty_aliases;
-                for (auto &t : r.shadow_reads) t->sync_shadow_in();
+                std::vector<std::shared_ptr<NmMaliTexture>> legacy_rot_in;
+                for (auto &t : r.shadow_reads) {
+                    if (!t) continue;
+                    if (t->has_gpu_rot_backing()) {
+                        bool dirty = false;
+                        if (t->needs_gpu_rot_in(dirty)) {
+                            if (dirty) push_unique_alias(dirty_aliases, t->host_alias_va());
+                            legacy_rot_in.push_back(t);
+                        }
+                    } else {
+                        t->sync_shadow_in();
+                    }
+                }
                 for (auto &t : r.iosurface_reads) {
-                    if (t && t->sync_iosurface_if_dirty()) {
+                    if (t && !t->has_gpu_rot_backing() && t->sync_iosurface_if_dirty()) {
                         push_unique_alias(dirty_aliases, t->host_alias_va());
                     }
                 }
                 for (auto &ca : r.pass.colors) {
                     if (ca.load_existing && ca.texture) {
-                        if (ca.texture->is_shadow_alias()) {
-                            ca.texture->sync_shadow_in();
-                        }
-                        if (ca.texture->is_iosurface() && ca.texture->sync_iosurface_if_dirty()) {
-                            push_unique_alias(dirty_aliases, ca.texture->host_alias_va());
+                        if (ca.texture->has_gpu_rot_backing()) {
+                            bool dirty = false;
+                            if (ca.texture->needs_gpu_rot_in(dirty)) {
+                                if (dirty) push_unique_alias(dirty_aliases, ca.texture->host_alias_va());
+                                legacy_rot_in.push_back(ca.texture);
+                            }
+                        } else {
+                            if (ca.texture->is_shadow_alias()) {
+                                ca.texture->sync_shadow_in();
+                            }
+                            if (ca.texture->is_iosurface() && ca.texture->sync_iosurface_if_dirty()) {
+                                push_unique_alias(dirty_aliases, ca.texture->host_alias_va());
+                            }
                         }
                     }
                 }
                 if (!dirty_aliases.empty()) {
                     (void)be.sync_dirty_aliases(dirty_aliases.data(), static_cast<uint32_t>(dirty_aliases.size()));
                 }
+                for (auto &t : legacy_rot_in) {
+                    if (!submit_legacy_rot(*t, /*to_phys=*/false)) {
+                        finish_with_status(NmCommandBufferStatus::Error, run_err);
+                        return;
+                    }
+                    t->mark_gpu_rot_synced_in();
+                }
                 if (r.pass.visibility_result_buffer) {
-                    const auto &oq_alloc = r.pass.visibility_result_buffer->allocation();
-                    (void)be.sync_cpu_to_gpu(oq_alloc, 0u, oq_alloc.size_bytes);
+                    const auto &oq_buf = r.pass.visibility_result_buffer;
+                    (void)oq_buf->sync_cpu_to_gpu(0u, oq_buf->allocation().size_bytes);
                 }
 
                 auto submit_legacy_yflip = [&](const NmMaliTexture &tex, uint32_t level, uint32_t slice) -> bool {
@@ -4561,9 +5279,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                         run_err = "yflip: nm_mali_csf_emit_compute_cs failed rc=" + std::to_string(yf_rc);
                         return false;
                     }
-                    if (arena.dirty_end > arena.dirty_start) {
-                        (void)be.sync_cpu_to_gpu(arena_bo, arena.dirty_start, arena.dirty_end - arena.dirty_start);
-                    }
+                    flush_arena_to_gpu();
                     if (!be.submit_compute(arena, yf_out, run_err)) {
                         return false;
                     }
@@ -4599,9 +5315,7 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                                        "render: nm_mali_csf_emit_render_pass_cs failed rc=" + std::to_string(rc));
                     return;
                 }
-                if (arena.dirty_end > arena.dirty_start) {
-                    (void)be.sync_cpu_to_gpu(arena_bo, arena.dirty_start, arena.dirty_end - arena.dirty_start);
-                }
+                flush_arena_to_gpu();
                 if (!be.submit_render(arena, rp_out, run_err)) {
                     finish_with_status(NmCommandBufferStatus::Error, run_err);
                     return;
@@ -4625,11 +5339,39 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                         }
                     }
                 }
-                for (auto &t : r.shadow_writes) t->sync_shadow_out();
+                NmSmallHandleSet<const void *, 8u> rotated_out;
+                for (const auto &ca : r.pass.colors) {
+                    if (ca.store_enable && ca.texture && ca.texture->has_gpu_rot_backing() &&
+                        rotated_out.insert(ca.texture.get())) {
+                        if (!submit_legacy_rot(*ca.texture, /*to_phys=*/true)) {
+                            finish_with_status(NmCommandBufferStatus::Error, run_err);
+                            return;
+                        }
+                    }
+                    if (ca.resolve_texture && ca.resolve_texture->has_gpu_rot_backing() &&
+                        rotated_out.insert(ca.resolve_texture.get())) {
+                        if (!submit_legacy_rot(*ca.resolve_texture, /*to_phys=*/true)) {
+                            finish_with_status(NmCommandBufferStatus::Error, run_err);
+                            return;
+                        }
+                    }
+                }
+                for (auto &t : r.shadow_writes) {
+                    if (!t) continue;
+                    if (t->has_gpu_rot_backing()) {
+                        if (rotated_out.insert(t.get()) && !submit_legacy_rot(*t, /*to_phys=*/true)) {
+                            finish_with_status(NmCommandBufferStatus::Error, run_err);
+                            return;
+                        }
+                    } else {
+                        t->sync_shadow_out();
+                    }
+                }
                 NmSmallHandleSet<uint64_t, 32u> written_aliases;
                 for (auto &t : r.iosurface_writes) {
                     if (t) {
-                        t->mark_gpu_wrote_iosurface();
+                        if (t->has_gpu_rot_backing()) t->mark_gpu_rot_written();
+                        else t->mark_gpu_wrote_iosurface();
                         push_unique_alias(written_aliases, t->host_alias_va());
                     }
                 }
@@ -4637,8 +5379,8 @@ void NmMaliCommandBuffer::execute_on_queue_thread(const std::shared_ptr<NmMaliQu
                     (void)be.sync_written_aliases(written_aliases.data(), static_cast<uint32_t>(written_aliases.size()));
                 }
                 if (r.pass.visibility_result_buffer) {
-                    const auto &oq_alloc = r.pass.visibility_result_buffer->allocation();
-                    (void)be.sync_gpu_to_cpu(oq_alloc, 0u, oq_alloc.size_bytes);
+                    const auto &oq_buf = r.pass.visibility_result_buffer;
+                    (void)oq_buf->sync_gpu_to_cpu(0u, oq_buf->allocation().size_bytes);
                 }
                 dev_->note_submit_render(rp.no_color_attachments, rp_out.emitted_draw_count,
                                          indexed_cnt, rp_out.hsr_prepass_active);
@@ -4671,6 +5413,8 @@ NmMaliQueueState::~NmMaliQueueState() {
         if (geom_buf_bo.handle) { be.free_bo(geom_buf_bo); geom_buf_bo = {}; }
         if (sample_pos_bo.handle) { be.free_bo(sample_pos_bo); sample_pos_bo = {}; }
         if (arena_bo.handle) { be.free_bo(arena_bo); arena_bo = {}; }
+        arena_shadow_buf.clear();
+        arena_shadow_buf.shrink_to_fit();
     }
 }
 
@@ -4749,9 +5493,12 @@ NmGpuAllocation *NmMaliQueueState::ensure_arena_bo_on_worker(uint64_t required_b
         be.free_bo(arena_bo);
         arena_bo = {};
     }
-    if (!dev->alloc_bo_with_oom_retry(required_bytes, 4096u, false, arena_bo)) {
+    if (!dev->alloc_bo_uninit_with_oom_retry(required_bytes, 4096u, arena_bo)) {
         arena_bo = {};
         return nullptr;
+    }
+    if (arena_shadow_buf.size() < arena_bo.size_bytes) {
+        arena_shadow_buf.resize(static_cast<size_t>(arena_bo.size_bytes));
     }
     return &arena_bo;
 }
@@ -4912,6 +5659,24 @@ NmMaliDevice::~NmMaliDevice() {
     {
         std::lock_guard<std::mutex> lk(rp_recycle_mu_);
         rp_recycle_pool_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(cs_recycle_mu_);
+        cs_recycle_pool_.clear();
+    }
+    {
+        std::vector<std::shared_ptr<NmSmallBufSlab>> drop_slabs;
+        {
+            std::lock_guard<std::mutex> lk(small_buf_slab_mu_);
+            for (auto &lane_vec : small_buf_slabs_) {
+                for (auto &s : lane_vec) {
+                    if (s) s->active_in_pool = false;
+                    drop_slabs.push_back(std::move(s));
+                }
+                lane_vec.clear();
+            }
+        }
+        drop_slabs.clear();
     }
     {
         std::lock_guard<std::mutex> lk(scratch_bo_mu_);
@@ -5202,20 +5967,219 @@ std::shared_ptr<NmMaliCommandQueue> NmMaliDevice::new_command_queue() {
     return std::make_shared<NmMaliCommandQueue>(shared_from_this());
 }
 
+bool NmMaliDevice::alloc_small_buf_from_slab(uint64_t length,
+                                             bool zero_init,
+                                             std::shared_ptr<NmSmallBufSlab> &out_slab,
+                                             uint32_t &out_offset,
+                                             uint32_t &out_slot_bytes,
+                                             uint8_t &out_cls,
+                                             bool &out_needs_zero) {
+    if (!backend_ || length == 0u || length > NmSmallBufSlab::kMaxSuballocBytes) return false;
+    uint8_t cls = 0u;
+    uint32_t slot_bytes = static_cast<uint32_t>(NmSmallBufSlab::kMinSlotBytes);
+    while (slot_bytes < length && cls + 1u < NmSmallBufSlab::kNumClasses) {
+        slot_bytes <<= 1u;
+        ++cls;
+    }
+    const uint8_t lane = zero_init ? 0u : 1u;
+    const uint16_t cls_bit = static_cast<uint16_t>(1u << cls);
+
+    {
+        std::lock_guard<std::mutex> lk(small_buf_slab_mu_);
+        auto &slabs = small_buf_slabs_[lane];
+        /* Fast path 1: O(1) free-list reuse from matching size class */
+        for (size_t i = slabs.size(); i > 0u; --i) {
+            auto &s = slabs[i - 1u];
+            if (!s || (s->free_class_mask & cls_bit) == 0u) continue;
+            auto &fv = s->free_offsets[cls];
+            if (fv.empty()) {
+                s->free_class_mask = static_cast<uint16_t>(s->free_class_mask & ~cls_bit);
+                continue;
+            }
+            out_offset = fv.back();
+            fv.pop_back();
+            if (fv.empty()) {
+                s->free_class_mask = static_cast<uint16_t>(s->free_class_mask & ~cls_bit);
+            }
+            ++s->live_allocs;
+            out_slab = s;
+            out_slot_bytes = slot_bytes;
+            out_cls = cls;
+            out_needs_zero = zero_init;
+            small_buf_slab_hits_.fetch_add(1u, std::memory_order_relaxed);
+            small_buf_slab_reuses_.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        }
+        /* Fast path 2: 256B-aligned bump carve from any slab in lane with room */
+        for (size_t i = slabs.size(); i > 0u; --i) {
+            auto &s = slabs[i - 1u];
+            if (!s || !s->bo.cpu_ptr) continue;
+            const uint64_t off = align_up_u64(s->bump_cursor, NmSmallBufSlab::kMinSlotBytes);
+            if (off <= s->bo.size_bytes && uint64_t(slot_bytes) <= s->bo.size_bytes - off) {
+                s->bump_cursor = off + uint64_t(slot_bytes);
+                ++s->live_allocs;
+                out_slab = s;
+                out_offset = static_cast<uint32_t>(off);
+                out_slot_bytes = slot_bytes;
+                out_cls = cls;
+                out_needs_zero = (zero_init && !s->zero_fresh);
+                small_buf_slab_hits_.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
+
+    /* Cold path: allocate a fresh 1 MiB WC slab BO OUTSIDE small_buf_slab_mu_ */
+    NmGpuAllocation new_bo{};
+    const bool ok = zero_init
+        ? alloc_bo_with_oom_retry(NmSmallBufSlab::kSlabBytes, 4096u, false, new_bo)
+        : alloc_bo_uninit_with_oom_retry(NmSmallBufSlab::kSlabBytes, 4096u, new_bo);
+    if (!ok || !new_bo.cpu_ptr || new_bo.size_bytes < uint64_t(slot_bytes)) {
+        if (new_bo.handle != 0u) backend_->free_bo(new_bo);
+        return false;
+    }
+
+    auto slab = std::make_shared<NmSmallBufSlab>();
+    slab->backend = backend_;
+    slab->dev_weak = weak_from_this();
+    slab->bo = new_bo;
+    slab->bump_cursor = uint64_t(slot_bytes);
+    slab->live_allocs = 1u;
+    slab->lane = lane;
+    slab->zero_fresh = zero_init;
+    slab->active_in_pool = true;
+    note_alloc_bytes(new_bo.size_bytes);
+    small_buf_slab_allocs_.fetch_add(1u, std::memory_order_relaxed);
+    small_buf_slab_hits_.fetch_add(1u, std::memory_order_relaxed);
+
+    {
+        std::lock_guard<std::mutex> lk(small_buf_slab_mu_);
+        small_buf_slabs_[lane].push_back(slab);
+    }
+    out_slab = std::move(slab);
+    out_offset = 0u;
+    out_slot_bytes = slot_bytes;
+    out_cls = cls;
+    out_needs_zero = false; /* Fresh Lane-0 BO is already zeroed by alloc_bo */
+    return true;
+}
+
+void NmMaliDevice::release_small_buf_slab_slot(const std::shared_ptr<NmSmallBufSlab> &slab,
+                                               uint32_t offset, uint8_t cls) noexcept {
+    if (!slab) return;
+    std::shared_ptr<NmSmallBufSlab> evicted;
+    {
+        std::lock_guard<std::mutex> lk(small_buf_slab_mu_);
+        if (slab->live_allocs > 0u) --slab->live_allocs;
+        if (slab->live_allocs == 0u) {
+            /* Automatic cross-class defragmentation when slab empties */
+            slab->bump_cursor = 0u;
+            for (auto &fv : slab->free_offsets) fv.clear();
+            slab->free_class_mask = 0u;
+            slab->zero_fresh = false;
+            if (slab->active_in_pool && slab->lane < 2u) {
+                auto &slabs = small_buf_slabs_[slab->lane];
+                size_t idle_cnt = 0u;
+                for (const auto &s : slabs) {
+                    if (s && s->live_allocs == 0u) ++idle_cnt;
+                }
+                if (idle_cnt > kMaxIdleSmallBufSlabsPerLane) {
+                    for (auto it = slabs.begin(); it != slabs.end(); ++it) {
+                        if (it->get() == slab.get()) {
+                            slab->active_in_pool = false;
+                            evicted = std::move(*it);
+                            slabs.erase(it);
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if (slab->active_in_pool && cls < NmSmallBufSlab::kNumClasses) {
+            slab->free_offsets[cls].push_back(offset);
+            slab->free_class_mask = static_cast<uint16_t>(slab->free_class_mask | (1u << cls));
+        }
+    }
+    evicted.reset();
+}
+
+bool NmMaliDevice::purge_idle_small_buf_slabs() {
+    std::vector<std::shared_ptr<NmSmallBufSlab>> evicted;
+    {
+        std::lock_guard<std::mutex> lk(small_buf_slab_mu_);
+        for (auto &slabs : small_buf_slabs_) {
+            auto it = slabs.begin();
+            while (it != slabs.end()) {
+                if (*it && (*it)->live_allocs == 0u) {
+                    (*it)->active_in_pool = false;
+                    evicted.push_back(std::move(*it));
+                    it = slabs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+    const bool any = !evicted.empty();
+    evicted.clear();
+    return any;
+}
+
 std::shared_ptr<NmMaliBuffer> NmMaliDevice::new_buffer(uint64_t length, const void *initial_data, std::string &err) {
     if (length == 0u || length > max_buffer_length()) {
         err = "newBuffer: invalid length";
         return nullptr;
     }
+    const bool has_init = (initial_data != nullptr);
+    /* Wave 3.0h: Suballocate <= 64 KiB internal WC buffers from 1 MiB slab pool (256B aligned).
+     * Cleanly falls back to dedicated BO if length > 64 KiB or 1 MiB slab alloc fails under OOM. */
+    if (length <= NmSmallBufSlab::kMaxSuballocBytes) {
+        std::shared_ptr<NmSmallBufSlab> slab;
+        uint32_t slab_off = 0u;
+        uint32_t slot_bytes = 0u;
+        uint8_t slab_cls = 0u;
+        bool needs_zero = false;
+        if (alloc_small_buf_from_slab(length, !has_init, slab, slab_off, slot_bytes, slab_cls, needs_zero)) {
+            uint8_t *dst = slab->bo.cpu_ptr + slab_off;
+            if (has_init) {
+                std::memcpy(dst, initial_data, static_cast<size_t>(length));
+                if (slot_bytes > length) {
+                    std::memset(dst + length, 0, static_cast<size_t>(slot_bytes - length));
+                }
+                (void)backend_->sync_cpu_to_gpu(slab->bo, slab_off, slot_bytes);
+            } else if (needs_zero) {
+                std::memset(dst, 0, static_cast<size_t>(slot_bytes));
+                (void)backend_->sync_cpu_to_gpu(slab->bo, slab_off, slot_bytes);
+            }
+            NmGpuAllocation sub{
+                slab->bo.handle,
+                slab->bo.gpu_va + slab_off,
+                dst,
+                slot_bytes,
+                false,
+                true,  /* external: lifetime owned by NmSmallBufSlab */
+                false, /* native WC slab */
+            };
+            return std::make_shared<NmMaliBuffer>(
+                shared_from_this(), sub, length, 0u, nullptr, nullptr,
+                std::move(slab), slab_off, slab_cls);
+        }
+    }
+
     uint64_t alloc_sz = align_up_u64(length, 4096u);
     NmGpuAllocation bo{};
-    if (!alloc_bo_with_oom_retry(alloc_sz, 4096u, false, bo)) {
+    const bool alloc_ok = has_init
+        ? alloc_bo_uninit_with_oom_retry(alloc_sz, 4096u, bo)
+        : alloc_bo_with_oom_retry(alloc_sz, 4096u, false, bo);
+    if (!alloc_ok) {
         err = "newBuffer: backend alloc_bo failed";
         return nullptr;
     }
-    if (initial_data && bo.cpu_ptr) {
+    if (has_init && bo.cpu_ptr) {
         std::memcpy(bo.cpu_ptr, initial_data, static_cast<size_t>(length));
-        (void)backend_->sync_cpu_to_gpu(bo, 0u, length);
+        if (bo.size_bytes > length) {
+            std::memset(bo.cpu_ptr + length, 0, static_cast<size_t>(bo.size_bytes - length));
+        }
+        (void)backend_->sync_cpu_to_gpu(bo, 0u, bo.size_bytes);
     }
     return std::make_shared<NmMaliBuffer>(shared_from_this(), bo, length);
 }
@@ -5252,6 +6216,10 @@ std::shared_ptr<NmMaliBuffer> NmMaliDevice::new_buffer_no_copy(void *host_ptr, u
 
 std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture(const NmTextureDescriptor &in_desc, std::string &err) {
     NmTextureDescriptor desc = normalize_tex_desc(in_desc);
+    if (desc.rotation != 0u) {
+        err = "newTexture: non-IOSurface texture cannot use non-zero rotation";
+        return nullptr;
+    }
     if (desc.width == 0u || desc.height == 0u || desc.width > 16384u || desc.height > 16384u) {
         err = "newTexture: invalid texture dimensions";
         return nullptr;
@@ -5310,7 +6278,10 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture(const NmTextureDescript
         const uint64_t z_bytes = align_up_u64(zl.total_bytes, 4096u);
         const uint64_t s_bytes = align_up_u64(sl.total_bytes, 4096u);
         NmGpuAllocation bo{};
-        if (!backend_->alloc_bo(z_bytes + s_bytes, 4096u, false, bo)) {
+        const bool ds_ok = (desc.storage_mode == NmStorageMode::Private)
+            ? alloc_bo_uninit_with_oom_retry(z_bytes + s_bytes, 4096u, bo)
+            : alloc_bo_with_oom_retry(z_bytes + s_bytes, 4096u, false, bo);
+        if (!ds_ok) {
             err = "newTexture: failed to allocate dual-plane DepthStencil BO";
             return nullptr;
         }
@@ -5333,7 +6304,10 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture(const NmTextureDescript
     }
     const uint64_t bytes = align_up_u64(ex.total_bytes, 4096u);
     NmGpuAllocation bo{};
-    if (!alloc_bo_with_oom_retry(bytes, 4096u, false, bo)) {
+    const bool tex_ok = (desc.storage_mode == NmStorageMode::Private)
+        ? alloc_bo_uninit_with_oom_retry(bytes, 4096u, bo)
+        : alloc_bo_with_oom_retry(bytes, 4096u, false, bo);
+    if (!tex_ok) {
         err = "newTexture: failed to allocate linear texture BO";
         return nullptr;
     }
@@ -5416,7 +6390,8 @@ bool NmMaliDevice::purge_idle_iosurface_bo_cache() {
             ycbcr_shadow_idle_bytes_ = 0u;
         }
     }
-    if (evicted.empty() && yevicted.empty()) return false;
+    const bool slab_purged = purge_idle_small_buf_slabs();
+    if (evicted.empty() && yevicted.empty() && !slab_purged) return false;
     /* Free evicted idle BOs outside cache locks (active weak_ptrs stay intact!) */
     evicted.clear();
     yevicted.clear();
@@ -5637,130 +6612,171 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture_from_iosurface_planar(
     std::function<uint32_t()> seed_reader,
     bool is_scanout,
     std::string &err,
-    std::shared_ptr<void> owner_guard) {
+    std::shared_ptr<void> owner_guard,
+    uint32_t surface_plane_width,
+    uint32_t surface_plane_height) {
     NmTextureDescriptor desc = normalize_tex_desc(in_desc);
-    if (!root_base_ptr || desc.width == 0u || desc.height == 0u || bytes_per_row == 0u) {
+    if (!root_base_ptr || desc.width == 0u || desc.height == 0u ||
+        bytes_per_row == 0u || total_alloc_size == 0u) {
         err = "newTextureFromIOSurface: invalid arguments";
         return nullptr;
     }
-    const uint32_t bpp = nm_mali_csf_format_bpp(desc.format);
-    if (bpp == 0u || bytes_per_row < desc.width * bpp) {
-        err = "newTextureFromIOSurface: unsupported format or invalid bytesPerRow";
+    if (desc.rotation > 3u) {
+        err = "newTextureFromIOSurface: unsupported rotation";
         return nullptr;
     }
-    const uint64_t plane_needed = uint64_t(bytes_per_row) * desc.height;
-    const uint64_t eff_total = std::max(total_alloc_size, plane_offset + plane_needed);
+    if (desc.rotation != 0u &&
+        (desc.tex_dim != NM_MALI_CSF_TEX_2D || desc.mipmap_levels != 1u ||
+         desc.array_length != 1u || desc.sample_count != 1u ||
+         is_dual_plane_ds(desc.format) || nm_mali_csf_format_is_compressed(desc.format))) {
+        err = "newTextureFromIOSurface: rotated IOSurface requires 2D single-mip linear format";
+        return nullptr;
+    }
+    const uint32_t bpp = nm_mali_csf_format_bpp(desc.format);
+    if (bpp == 0u) {
+        err = "newTextureFromIOSurface: unsupported format";
+        return nullptr;
+    }
+    if (plane_offset >= total_alloc_size) {
+        err = "newTextureFromIOSurface: plane_offset exceeds allocSize";
+        return nullptr;
+    }
+    const uint64_t avail_plane_bytes = total_alloc_size - plane_offset;
+
+    /* Wave 2.9q: Strict physical-plane bounds validation (transposed for rotation 1/3)!
+     * Prevents BOTH import_bytes inflation past IOSurfaceGetAllocSize AND sync_shadow_in/out SIGSEGV! */
+    const bool transposed = (desc.rotation == 1u || desc.rotation == 3u);
+    const uint32_t phys_w = transposed ? desc.height : desc.width;
+    const uint32_t phys_h = transposed ? desc.width : desc.height;
+    if ((surface_plane_width > 0u && phys_w > surface_plane_width) ||
+        (surface_plane_height > 0u && phys_h > surface_plane_height)) {
+        err = "newTextureFromIOSurface: descriptor exceeds IOSurface plane dimensions";
+        return nullptr;
+    }
+    const uint64_t phys_row_bytes = uint64_t(phys_w) * uint64_t(bpp);
+    const uint64_t tex_row_bytes = uint64_t(desc.width) * uint64_t(bpp);
+    if (phys_row_bytes == 0u || tex_row_bytes == 0u ||
+        tex_row_bytes > (UINT32_MAX - 64u) ||
+        uint64_t(bytes_per_row) < phys_row_bytes) {
+        err = "newTextureFromIOSurface: bytesPerRow smaller than physical row bytes";
+        return nullptr;
+    }
+    const uint64_t min_plane_bytes =
+        (phys_h > 1u ? uint64_t(bytes_per_row) * uint64_t(phys_h - 1u) : 0u) + phys_row_bytes;
+    if (min_plane_bytes > avail_plane_bytes) {
+        err = "newTextureFromIOSurface: plane span exceeds IOSurface allocSize";
+        return nullptr;
+    }
 
     const uintptr_t root_addr = reinterpret_cast<uintptr_t>(root_base_ptr);
     const uintptr_t page_base = root_addr & ~uintptr_t(4095u);
     const uint64_t root_page_off = static_cast<uint64_t>(root_addr - page_base);
+    if (root_page_off > UINT64_MAX - total_alloc_size ||
+        root_page_off + total_alloc_size > UINT64_MAX - 4095u) {
+        err = "newTextureFromIOSurface: allocation size overflow";
+        return nullptr;
+    }
     const uint64_t eff_plane_off = root_page_off + plane_offset;
     const uintptr_t plane_addr = root_addr + static_cast<uintptr_t>(plane_offset);
-    const uint64_t import_bytes = align_up_u64(root_page_off + eff_total, 4096u);
+    /* NEVER inflate import_bytes past total_alloc_size (prevents BO_IMPORT on unmapped trailing pages)! */
+    const uint64_t import_bytes = align_up_u64(root_page_off + total_alloc_size, 4096u);
+    const bool need_writable = desc.render_target || desc.shader_write;
+    const bool seed_tracked = static_cast<bool>(seed_reader);
 
-    /* Phase 6 P6-1 + Wave 2.4 Smoothness v2:
-     * Unified root-base zero-copy import with active weak_ptr sharing (bi-planar Y/CbCr & concurrent wraps)
-     * PLUS bounded idle LRU cache (32 entries / 96 MiB when owner_guard pins IOSurfaceRef VA lifetime).
-     * Eliminates 95%+ of redundant BO_IMPORT + 6,996-page prepare() + 27 MB dc civac + VM_MAP/UNMAP! */
-    if ((plane_addr & 63u) == 0u && (bytes_per_row & 63u) == 0u) {
-        const bool need_writable = desc.render_target || desc.shader_write;
+    /* Helper: shared zero-copy root-base BO import with active weak_ptr + 192 MiB idle LRU */
+    auto acquire_or_import_bo = [&](bool &out_cache_hit) -> std::shared_ptr<NmImportedIosurfaceBo> {
+        out_cache_hit = false;
         const IosurfaceBoKey key{iosurface_id, static_cast<uint64_t>(page_base), import_bytes};
-        std::shared_ptr<NmImportedIosurfaceBo> cached;
         if (iosurface_id != 0u) {
             std::lock_guard<std::mutex> lk(iosurf_bo_mu_);
             auto idle_it = iosurf_bo_idle_map_.find(key);
             if (idle_it != iosurf_bo_idle_map_.end()) {
                 const auto &cand = idle_it->second->second;
-                if (cand && (!need_writable || cand->writable)) {
+                if (cand && (!need_writable || cand->writable) && (seed_tracked || !cand->seed_tracked)) {
                     iosurf_bo_idle_lru_.splice(iosurf_bo_idle_lru_.begin(), iosurf_bo_idle_lru_, idle_it->second);
-                    cached = cand;
+                    out_cache_hit = true;
+                    return cand;
                 }
             }
-            if (!cached) {
-                auto act_it = iosurf_bo_active_.find(key);
-                if (act_it != iosurf_bo_active_.end()) {
-                    auto cand = act_it->second.lock();
-                    if (cand && (!need_writable || cand->writable)) {
-                        cached = std::move(cand);
-                    } else if (!cand) {
-                        iosurf_bo_active_.erase(act_it);
-                    }
+            auto act_it = iosurf_bo_active_.find(key);
+            if (act_it != iosurf_bo_active_.end()) {
+                auto cand = act_it->second.lock();
+                if (cand && (!need_writable || cand->writable) && (seed_tracked || !cand->seed_tracked)) {
+                    out_cache_hit = true;
+                    return cand;
+                } else if (!cand) {
+                    iosurf_bo_active_.erase(act_it);
                 }
             }
-        }
-
-        if (cached) {
-            iosurface_bo_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
-            note_iosurface_import();
-            if (plane_offset > 0u) note_planar_iosurface_import();
-            auto tex = std::make_shared<NmMaliTexture>(
-                shared_from_this(), desc, cached->bo, false /* lifetime owned by cached holder */,
-                eff_plane_off, bytes_per_row, 0u, 0u,
-                nullptr, 0u, 0u, false,
-                NM_MALI_CSF_TILING_LINEAR, false);
-            tex->attach_iosurface_bo_holder(std::move(cached));
-            tex->configure_iosurface(iosurface_id, static_cast<uint64_t>(page_base),
-                                     std::move(seed_reader), is_scanout);
-            return tex;
         }
 
         NmGpuAllocation bo{};
-        bool imp_ok = backend_->import_host_bo(reinterpret_cast<void *>(page_base), import_bytes,
-                                               !need_writable, bo);
+        bool imp_ok = backend_->import_host_bo_ex(reinterpret_cast<void *>(page_base), import_bytes,
+                                                  !need_writable, seed_tracked, bo);
         if (!imp_ok && purge_idle_iosurface_bo_cache()) {
-            imp_ok = backend_->import_host_bo(reinterpret_cast<void *>(page_base), import_bytes,
-                                              !need_writable, bo);
+            imp_ok = backend_->import_host_bo_ex(reinterpret_cast<void *>(page_base), import_bytes,
+                                                 !need_writable, seed_tracked, bo);
         }
-        if (imp_ok) {
-            auto holder = std::make_shared<NmImportedIosurfaceBo>();
-            holder->backend = backend_;
-            holder->dev_weak = weak_from_this();
-            holder->bo = bo;
-            holder->host_alias_va = static_cast<uint64_t>(page_base);
-            holder->iosurface_id = iosurface_id;
-            holder->writable = need_writable;
-            holder->owner_guard = std::move(owner_guard);
-            note_alloc_bytes(bo.size_bytes);
+        if (!imp_ok) return nullptr;
 
-            if (iosurface_id != 0u) {
-                std::vector<std::shared_ptr<NmImportedIosurfaceBo>> evicted;
-                {
-                    std::lock_guard<std::mutex> lk(iosurf_bo_mu_);
-                    iosurf_bo_active_[key] = holder;
-                    if (holder->owner_guard && bo.size_bytes <= iosurf_idle_max_bytes_) {
-                        auto old_idle = iosurf_bo_idle_map_.find(key);
-                        if (old_idle != iosurf_bo_idle_map_.end()) {
-                            iosurf_bo_idle_bytes_ -= old_idle->second->second->bo.size_bytes;
-                            evicted.push_back(std::move(old_idle->second->second));
-                            iosurf_bo_idle_lru_.erase(old_idle->second);
-                            iosurf_bo_idle_map_.erase(old_idle);
-                        }
-                        while (!iosurf_bo_idle_lru_.empty() &&
-                               (iosurf_bo_idle_lru_.size() >= iosurf_idle_max_entries_ ||
-                                iosurf_bo_idle_bytes_ + bo.size_bytes > iosurf_idle_max_bytes_)) {
-                            auto last = std::prev(iosurf_bo_idle_lru_.end());
-                            iosurf_bo_idle_bytes_ -= last->second->bo.size_bytes;
-                            evicted.push_back(std::move(last->second));
-                            iosurf_bo_idle_map_.erase(last->first);
-                            iosurf_bo_idle_lru_.erase(last);
-                        }
-                        iosurf_bo_idle_lru_.emplace_front(key, holder);
-                        iosurf_bo_idle_map_[key] = iosurf_bo_idle_lru_.begin();
-                        iosurf_bo_idle_bytes_ += bo.size_bytes;
+        note_alloc_bytes(bo.size_bytes);
+        auto holder = std::make_shared<NmImportedIosurfaceBo>();
+        holder->backend = backend_;
+        holder->dev_weak = weak_from_this();
+        holder->bo = bo;
+        holder->iosurface_id = iosurface_id;
+        holder->host_alias_va = static_cast<uint64_t>(page_base);
+        holder->writable = need_writable;
+        holder->seed_tracked = seed_tracked;
+        holder->owner_guard = owner_guard;
+
+        if (iosurface_id != 0u) {
+            std::vector<std::shared_ptr<NmImportedIosurfaceBo>> evicted;
+            {
+                std::lock_guard<std::mutex> lk(iosurf_bo_mu_);
+                iosurf_bo_active_[key] = holder;
+                if (owner_guard && bo.size_bytes <= iosurf_idle_max_bytes_) {
+                    auto old_idle = iosurf_bo_idle_map_.find(key);
+                    if (old_idle != iosurf_bo_idle_map_.end()) {
+                        iosurf_bo_idle_bytes_ -= old_idle->second->second->bo.size_bytes;
+                        evicted.push_back(std::move(old_idle->second->second));
+                        iosurf_bo_idle_lru_.erase(old_idle->second);
+                        iosurf_bo_idle_map_.erase(old_idle);
                     }
-                    if (iosurf_bo_active_.size() > 512u) {
-                        for (auto it = iosurf_bo_active_.begin(); it != iosurf_bo_active_.end();) {
-                            if (it->second.expired()) it = iosurf_bo_active_.erase(it);
-                            else ++it;
-                        }
+                    while (!iosurf_bo_idle_lru_.empty() &&
+                           (iosurf_bo_idle_lru_.size() >= iosurf_idle_max_entries_ ||
+                            iosurf_bo_idle_bytes_ + bo.size_bytes > iosurf_idle_max_bytes_)) {
+                        auto last = std::prev(iosurf_bo_idle_lru_.end());
+                        iosurf_bo_idle_bytes_ -= last->second->bo.size_bytes;
+                        evicted.push_back(std::move(last->second));
+                        iosurf_bo_idle_map_.erase(last->first);
+                        iosurf_bo_idle_lru_.erase(last);
+                    }
+                    iosurf_bo_idle_lru_.emplace_front(key, holder);
+                    iosurf_bo_idle_map_[key] = iosurf_bo_idle_lru_.begin();
+                    iosurf_bo_idle_bytes_ += bo.size_bytes;
+                }
+                if (iosurf_bo_active_.size() > 512u) {
+                    for (auto it = iosurf_bo_active_.begin(); it != iosurf_bo_active_.end();) {
+                        if (it->second.expired()) it = iosurf_bo_active_.erase(it);
+                        else ++it;
                     }
                 }
-                /* Drop evicted holders OUTSIDE iosurf_bo_mu_ so free_bo never nests locks! */
-                evicted.clear();
             }
+            /* Drop evicted holders OUTSIDE iosurf_bo_mu_ so free_bo never nests locks! */
+            evicted.clear();
+        }
+        return holder;
+    };
 
+    /* Unrotated (rotation == 0): Phase 6 P6-1 + Wave 2.4/2.5 zero-copy import fast path! */
+    if (desc.rotation == 0u && (plane_addr & 63u) == 0u && (bytes_per_row & 63u) == 0u) {
+        bool cache_hit = false;
+        if (auto holder = acquire_or_import_bo(cache_hit)) {
+            if (cache_hit) iosurface_bo_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
             note_iosurface_import();
             if (plane_offset > 0u) note_planar_iosurface_import();
+            const NmGpuAllocation bo = holder->bo;
             auto tex = std::make_shared<NmMaliTexture>(
                 shared_from_this(), desc, bo, false /* lifetime owned by holder */,
                 eff_plane_off, bytes_per_row, 0u, 0u,
@@ -5773,14 +6789,35 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture_from_iosurface_planar(
         }
     }
 
-    /* Phase 6 P6-1 transparent 64B-aligned shadow fallback for unaligned planes/odd strides! */
-    const uint32_t aligned_stride = align_up_u32(desc.width * bpp, 64u);
-    const uint64_t shadow_size = align_up_u64(uint64_t(aligned_stride) * desc.height, 4096u);
+    /* Aligned 64B linear shadow BO for unaligned strides OR rotated IOSurfaces (rotation 1/2/3)! */
+    const uint32_t aligned_stride = align_up_u32(static_cast<uint32_t>(tex_row_bytes), 64u);
+    const uint64_t shadow_size = align_up_u64(uint64_t(aligned_stride) * uint64_t(desc.height), 4096u);
     NmGpuAllocation shadow_bo{};
-    if (!backend_->alloc_bo(shadow_size, 4096u, false, shadow_bo)) {
-        err = "newTextureFromIOSurface: failed to allocate 64B-aligned shadow BO for unaligned plane";
+    if (!alloc_bo_uninit_with_oom_retry(shadow_size, 4096u, shadow_bo)) {
+        err = "newTextureFromIOSurface: failed to allocate 64B-aligned shadow BO";
         return nullptr;
     }
+    note_alloc_bytes(shadow_bo.size_bytes);
+
+    /* Wave 2.9q: For rotated 4B/px IOSurfaces (e.g. QuartzCore Portrait 2136x3200 on 3200x2136 BGRA8),
+     * also zero-copy import the physical IOSurface so Mali Valhall G925 executes the 2D rotate blit
+     * directly in-batch (<1 ms) with full DPU RCH9 scanout fencing & COHERENCY_NONE cache sync! */
+    std::shared_ptr<NmMaliTexture::NmRotatedPhysState> rot_state;
+    if (desc.rotation != 0u && bpp == 4u && (eff_plane_off & 3u) == 0u && (bytes_per_row & 3u) == 0u) {
+        bool cache_hit = false;
+        if (auto phys_holder = acquire_or_import_bo(cache_hit)) {
+            if (cache_hit) iosurface_bo_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+            rot_state = std::make_shared<NmMaliTexture::NmRotatedPhysState>();
+            rot_state->phys_bo = std::move(phys_holder);
+            rot_state->phys_plane_offset = eff_plane_off;
+            rot_state->phys_bpr = bytes_per_row;
+            rot_state->phys_w = phys_w;
+            rot_state->phys_h = phys_h;
+            rot_state->phys_avail_bytes = avail_plane_bytes;
+            rot_state->needs_in.store(true, std::memory_order_release);
+        }
+    }
+
     note_iosurface_import();
     if (plane_offset > 0u) note_planar_iosurface_import();
     note_shadow_iosurface_fallback();
@@ -5789,10 +6826,17 @@ std::shared_ptr<NmMaliTexture> NmMaliDevice::new_texture_from_iosurface_planar(
         0u, aligned_stride, 0u, 0u,
         nullptr, 0u, 0u, true /* is_shadow_alias */,
         NM_MALI_CSF_TILING_LINEAR, false);
-    tex->set_shadow_host_surface(reinterpret_cast<uint8_t *>(plane_addr), bytes_per_row, plane_needed);
-    tex->configure_iosurface(iosurface_id, 0u /* shadow BO uses CPU memcpy sync */,
-                             std::move(seed_reader), false);
-    tex->sync_shadow_in();
+    tex->set_shadow_host_surface(reinterpret_cast<uint8_t *>(plane_addr), bytes_per_row, avail_plane_bytes);
+    if (rot_state) {
+        tex->set_rotated_phys_state(std::move(rot_state));
+        tex->configure_iosurface(iosurface_id, static_cast<uint64_t>(page_base),
+                                 std::move(seed_reader), is_scanout);
+        /* Lazy GPU rot_in: skip eager 27 MB CPU copy on wrap (0 ms on Clear/DontCare render passes)! */
+    } else {
+        tex->configure_iosurface(iosurface_id, 0u /* CPU shadow uses bounds-safe memcpy + dcache flush */,
+                                 std::move(seed_reader), false);
+        tex->sync_shadow_in();
+    }
     return tex;
 }
 
@@ -6821,6 +7865,20 @@ std::shared_ptr<NmMaliComputePipeline> NmMaliDevice::get_yflip_inplace_u8_pso(st
     return yflip_inplace_u8_;
 }
 
+std::shared_ptr<NmMaliComputePipeline> NmMaliDevice::get_rot_2d_u32_pso(std::string &err) {
+    std::lock_guard<std::mutex> lk(blit_mu_);
+    if (!rot_2d_u32_) {
+        auto built = blit_kernels::build_cs_rot_2d_u32();
+        auto lib = new_library_with_prebuilt({{std::move(built.mod), std::move(built.ep)}});
+        auto fn = lib->new_function("nm_rot_2d_u32", err);
+        if (fn) {
+            fn->library = lib;
+            rot_2d_u32_ = new_compute_pipeline(fn, NmMaliCompileOptions{}, err);
+        }
+    }
+    return rot_2d_u32_;
+}
+
 void NmMaliDevice::register_in_flight_cb(const std::shared_ptr<NmMaliCommandBuffer> &cb) {
     if (!cb) return;
     std::lock_guard<std::mutex> lk(in_flight_mu_);
@@ -6840,18 +7898,22 @@ void NmMaliDevice::unregister_in_flight_cb(const NmMaliCommandBuffer *cb) {
 
 bool NmMaliDevice::is_texture_complete(const NmMaliTexture &tex) const {
     if (in_flight_cb_count_.load(std::memory_order_acquire) == 0u) return true;
-    const uint64_t bo_h = tex.bo_handle();
+    const auto &bb = tex.backing_buffer();
+    const bool back_is_slab = bb && bb->is_slab_suballocated();
+    const uint64_t bo_h = (tex.is_zero_copy_alias() && back_is_slab) ? 0u : tex.bo_handle();
     const uint32_t sid = tex.iosurface_id();
     const uint64_t alias = tex.host_alias_va();
-    const uint64_t back_h = tex.backing_buffer() ? tex.backing_buffer()->allocation().handle : 0u;
-    if (bo_h == 0u && sid == 0u && alias == 0u && back_h == 0u) return true;
+    const uint64_t back_h = (bb && !back_is_slab) ? bb->allocation().handle : 0u;
+    const uint64_t back_va = back_is_slab ? bb->gpu_va() : 0u;
+    if (bo_h == 0u && sid == 0u && alias == 0u && back_h == 0u && back_va == 0u) return true;
     std::lock_guard<std::mutex> lk(in_flight_mu_);
     for (const auto &cb : in_flight_cbs_) {
         if (!cb) continue;
         const auto st = cb->status();
         if (st == NmCommandBufferStatus::Completed || st == NmCommandBufferStatus::Error) continue;
         if (cb->uses_resource(bo_h, sid, alias) ||
-            (back_h != 0u && cb->uses_resource(back_h, 0u, 0u))) {
+            (back_h != 0u && cb->uses_resource(back_h, 0u, 0u)) ||
+            (back_va != 0u && cb->uses_buffer_va(back_va))) {
             return false;
         }
     }
@@ -6862,12 +7924,15 @@ bool NmMaliDevice::is_buffer_complete(const NmMaliBuffer &buf) const {
     if (in_flight_cb_count_.load(std::memory_order_acquire) == 0u) return true;
     const uint64_t bo_h = buf.allocation().handle;
     if (bo_h == 0u) return true;
+    const bool is_slab = buf.is_slab_suballocated();
+    const uint64_t buf_va = buf.gpu_va();
     std::lock_guard<std::mutex> lk(in_flight_mu_);
     for (const auto &cb : in_flight_cbs_) {
         if (!cb) continue;
         const auto st = cb->status();
         if (st == NmCommandBufferStatus::Completed || st == NmCommandBufferStatus::Error) continue;
-        if (cb->uses_resource(bo_h, 0u, 0u)) {
+        const bool hit = is_slab ? cb->uses_buffer_va(buf_va) : cb->uses_resource(bo_h, 0u, 0u);
+        if (hit) {
             return false;
         }
     }
@@ -6875,11 +7940,14 @@ bool NmMaliDevice::is_buffer_complete(const NmMaliBuffer &buf) const {
 }
 
 void NmMaliDevice::wait_for_texture(const NmMaliTexture &tex) {
-    const uint64_t bo_h = tex.bo_handle();
+    const auto &bb = tex.backing_buffer();
+    const bool back_is_slab = bb && bb->is_slab_suballocated();
+    const uint64_t bo_h = (tex.is_zero_copy_alias() && back_is_slab) ? 0u : tex.bo_handle();
     const uint32_t sid = tex.iosurface_id();
     const uint64_t alias = tex.host_alias_va();
-    const uint64_t back_h = tex.backing_buffer() ? tex.backing_buffer()->allocation().handle : 0u;
-    if (bo_h == 0u && sid == 0u && alias == 0u && back_h == 0u) return;
+    const uint64_t back_h = (bb && !back_is_slab) ? bb->allocation().handle : 0u;
+    const uint64_t back_va = back_is_slab ? bb->gpu_va() : 0u;
+    if (bo_h == 0u && sid == 0u && alias == 0u && back_h == 0u && back_va == 0u) return;
 
     resource_wait_calls_.fetch_add(1u, std::memory_order_relaxed);
     if (in_flight_cb_count_.load(std::memory_order_acquire) == 0u) return;
@@ -6889,7 +7957,8 @@ void NmMaliDevice::wait_for_texture(const NmMaliTexture &tex) {
         for (const auto &cb : in_flight_cbs_) {
             if (!cb || cb.get() == t_active_cb_handler) continue;
             if (cb->uses_resource(bo_h, sid, alias) ||
-                (back_h != 0u && cb->uses_resource(back_h, 0u, 0u))) {
+                (back_h != 0u && cb->uses_resource(back_h, 0u, 0u)) ||
+                (back_va != 0u && cb->uses_buffer_va(back_va))) {
                 matched.push_back(cb);
             }
         }
@@ -6905,6 +7974,8 @@ void NmMaliDevice::wait_for_texture(const NmMaliTexture &tex) {
 void NmMaliDevice::wait_for_buffer(const NmMaliBuffer &buf) {
     const uint64_t bo_h = buf.allocation().handle;
     if (bo_h == 0u) return;
+    const bool is_slab = buf.is_slab_suballocated();
+    const uint64_t buf_va = buf.gpu_va();
 
     resource_wait_calls_.fetch_add(1u, std::memory_order_relaxed);
     if (in_flight_cb_count_.load(std::memory_order_acquire) == 0u) return;
@@ -6913,7 +7984,8 @@ void NmMaliDevice::wait_for_buffer(const NmMaliBuffer &buf) {
         std::lock_guard<std::mutex> lk(in_flight_mu_);
         for (const auto &cb : in_flight_cbs_) {
             if (!cb || cb.get() == t_active_cb_handler) continue;
-            if (cb->uses_resource(bo_h, 0u, 0u)) {
+            const bool hit = is_slab ? cb->uses_buffer_va(buf_va) : cb->uses_resource(bo_h, 0u, 0u);
+            if (hit) {
                 matched.push_back(cb);
             }
         }
@@ -6964,6 +8036,62 @@ void NmMaliDevice::recycle_recorded_rp(NmMaliCommandBuffer::RecordedRenderPass &
     if (rp_recycle_pool_.size() < 8u) {
         rp_recycle_pool_.push_back(std::move(r));
     }
+}
+
+NmMaliCommandBuffer::RecordedCompute NmMaliDevice::acquire_recorded_compute() {
+    std::lock_guard<std::mutex> lk(cs_recycle_mu_);
+    if (!cs_recycle_pool_.empty()) {
+        NmMaliCommandBuffer::RecordedCompute c = std::move(cs_recycle_pool_.back());
+        cs_recycle_pool_.pop_back();
+        return c;
+    }
+    return NmMaliCommandBuffer::RecordedCompute{};
+}
+
+void NmMaliDevice::recycle_recorded_compute(NmMaliCommandBuffer::RecordedCompute &&c) {
+    c.pso.reset();
+    c.buffers.clear();
+    c.inline_buffers.clear();
+    c.textures.clear();
+    c.samplers.clear();
+    c.shadow_reads.clear();
+    c.shadow_writes.clear();
+    c.iosurface_reads.clear();
+    c.iosurface_writes.clear();
+    c.keep_bufs.clear();
+    c.keep_texs.clear();
+    c.gx = 1u; c.gy = 1u; c.gz = 1u;
+    c.tgx = 0u; c.tgy = 0u; c.tgz = 0u;
+    c.dynamic_wls_bytes = 0u;
+    c.base_wg_x = 0u; c.base_wg_y = 0u; c.base_wg_z = 0u;
+    c.total_gx = 0u; c.total_gy = 0u; c.total_gz = 0u;
+    c.base_global_x = 0u; c.base_global_y = 0u; c.base_global_z = 0u;
+    c.tpg_x = 0u; c.tpg_y = 0u; c.tpg_z = 0u;
+    c.skip_pre_flush = false;
+    c.is_blit = false;
+    c.is_ds_single_plane_blit = false;
+    c.is_indirect = false;
+    c.indirect_buf.reset();
+    c.indirect_offset = 0u;
+    if (c.buffers.capacity() > 64u || c.keep_bufs.capacity() > 64u) return;
+    std::lock_guard<std::mutex> lk(cs_recycle_mu_);
+    if (cs_recycle_pool_.size() < 16u) {
+        cs_recycle_pool_.push_back(std::move(c));
+    }
+}
+
+void NmMaliDevice::set_cb_error_callback(std::function<void(NmMaliCommandBuffer &)> fn) {
+    std::lock_guard<std::mutex> lk(cb_err_cb_mu_);
+    cb_error_cb_ = std::move(fn);
+}
+
+void NmMaliDevice::notify_cb_error(NmMaliCommandBuffer &cb) {
+    std::function<void(NmMaliCommandBuffer &)> fn;
+    {
+        std::lock_guard<std::mutex> lk(cb_err_cb_mu_);
+        fn = cb_error_cb_;
+    }
+    if (fn) fn(cb);
 }
 
 NmDeviceTelemetry NmMaliDevice::telemetry() const {
@@ -7022,6 +8150,9 @@ NmDeviceTelemetry NmMaliDevice::telemetry() const {
         oom_iosurf_purges_.load(),
         ycbcr_cache_hits_.load(),
         ycbcr_conv_us_.load(),
+        small_buf_slab_hits_.load(std::memory_order_relaxed),
+        small_buf_slab_reuses_.load(std::memory_order_relaxed),
+        small_buf_slab_allocs_.load(std::memory_order_relaxed),
     };
 }
 
@@ -7079,6 +8210,22 @@ void NmMaliDevice::forget_iosurface_alias(uint64_t alias) {
     if (alias == 0u) return;
     std::lock_guard<std::mutex> lk(iosurf_seed_mu_);
     iosurf_registered_aliases_.erase(alias);
+}
+
+uint64_t NmMaliDevice::bump_iosurface_gpu_write_gen(uint32_t surface_id) {
+    if (surface_id == 0u) return 0u;
+    const uint64_t g = next_iosurf_gpu_write_gen_.fetch_add(1u, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(iosurf_seed_mu_);
+    if (iosurf_gpu_write_gen_.size() > 4096u) iosurf_gpu_write_gen_.clear();
+    iosurf_gpu_write_gen_[surface_id] = g;
+    return g;
+}
+
+uint64_t NmMaliDevice::get_iosurface_gpu_write_gen(uint32_t surface_id) {
+    if (surface_id == 0u) return 0u;
+    std::lock_guard<std::mutex> lk(iosurf_seed_mu_);
+    auto it = iosurf_gpu_write_gen_.find(surface_id);
+    return (it != iosurf_gpu_write_gen_.end()) ? it->second : 0u;
 }
 
 void NmMaliDevice::note_buffer_alias(bool zero_copy) {

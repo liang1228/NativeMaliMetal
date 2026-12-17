@@ -22,3 +22,10 @@
 2. **Video-Stream YCbCr & Large-BO Pool Scaling**: Raises `kYcbcrIdleMaxBytes` to `192 MiB` and best-fit `4..32 MiB` large-BO recycle pool to `6 slots / 96 MiB` (drained first under OOM).
 3. **Dual-Row 4:2:0 Chroma-Reuse NEON Kernel (`nm_mali_ycbcr8_convert_2x8px_420_neon`)**: Processes luma row pairs `(y, y+1)` per shared 4:2:0 chroma row, halving chroma loads and MACs bit-exact against the Q13 scalar reference.
 4. **CSF v13 Verification**: Every command-stream test validates emitted CSF v13 descriptors through Mesa `libpandecode-arch-v13` under ASan/UBSan.
+
+## 4. Folded `Wave 2.9q..3.0h` Upgrades (Format v7 / ABI v11 Preserved)
+
+1. **`Wave 2.9q` 360-Degree Portrait Fix**: `NmBlitRot2DParams` + `nm_mali_make_rot_2d_params` 2D affine rotation blit covering 90/180/270-degree orientations with strict bounds checks.
+2. **`Wave 3.0c` P1-1..P1-4 Smoothness**: Write-back shadow staging, `alloc_bo_uninit_with_oom_retry` tail-padding zeroing, read-only flags, and intra-batch `nop_l2` flush trimming.
+3. **`Wave 3.0e` Defect A2 & `Wave 3.0g` M1/M2 Flicker Cure**: Ensures `run_sync` (`active_q == nullptr`) never releases queue-owned `arena_bo`; defers `fire_scheduled_handlers()` after `submit_batch()` + `sync_written_aliases()` + `surface_write_end()` with non-scanout PA0 fences.
+4. **`Wave 3.0h` 1 MiB WC Small-Buffer Slab Suballocator & CB Hot-Path**: `NmSmallBufSlab` suballocates `<= 64 KiB` internal buffers across 9 power-of-two classes with 256B alignment, separate zero-init/uninit lanes, exact `used_buffer_vas_` completion tracking, lazy `WorkerBatchScratch`, and a 16-slot `RecordedCompute` recycler while preserving `.nmvalhall` Format v7 / ABI v11 compatibility.

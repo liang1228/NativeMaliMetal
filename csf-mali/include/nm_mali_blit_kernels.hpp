@@ -857,6 +857,205 @@ inline BuiltAirShader build_cs_yflip_inplace_u8() {
     return build_cs_yflip_inplace_linear(8u);
 }
 
+/* Wave 2.9q: Uniform params block for 2D linear IOSurface rotation blit (buffer(2))
+ * Computes exact affine index: src_idx = src_origin + dx * src_step_x + dy * src_step_y
+ * Covers rotation 1 (90 deg), 2 (180 deg), 3 (270 deg, QuartzCore Portrait) in BOTH
+ * directions (shadow->phys and phys->shadow) with hard GPU bounds guard src_idx < src_max_elems. */
+struct NmBlitRot2DParams {
+    uint32_t dst_w;         /* destination width in u32 pixels */
+    uint32_t dst_h;         /* destination height in u32 pixels */
+    uint32_t dst_stride;    /* destination row stride in u32 elements */
+    uint32_t src_origin;    /* base u32 element index for (dx=0, dy=0) */
+    uint32_t src_step_x;    /* wrapping u32 delta per +1 dx */
+    uint32_t src_step_y;    /* wrapping u32 delta per +1 dy */
+    uint32_t src_max_elems; /* hard upper bound on src u32 element index */
+    uint32_t reserved;
+};
+
+/* Pure helper computing exact affine params for MTLTextureRotation (1/2/3) in either direction.
+ * Proven from 24A446 QuartzCore CA::OGL::MetalContext::get_surface / ortho projection / scissor:
+ *   rotation == 3 (270 CW / 90 CCW, QuartzCore Portrait):
+ *     tex[ty][tx] <-> phys[sy][sx] with tx = (tex_w - 1) - sy, ty = sx  (tex_w = phys_h, tex_h = phys_w)
+ *   rotation == 1 (90 CW / 270 CCW):
+ *     tex[ty][tx] <-> phys[sy][sx] with tx = sy, ty = (tex_h - 1) - sx  (tex_w = phys_h, tex_h = phys_w)
+ *   rotation == 2 (180):
+ *     tex[ty][tx] <-> phys[sy][sx] with tx = (tex_w - 1) - sx, ty = (tex_h - 1) - sy */
+inline bool nm_mali_make_rot_2d_params(uint8_t rotation,
+                                       bool to_phys,
+                                       uint32_t tex_w,
+                                       uint32_t tex_h,
+                                       uint32_t tex_stride_elems,
+                                       uint32_t phys_w,
+                                       uint32_t phys_h,
+                                       uint32_t phys_stride_elems,
+                                       uint32_t src_max_elems,
+                                       NmBlitRot2DParams &out) noexcept {
+    out = NmBlitRot2DParams{};
+    if (tex_w == 0u || tex_h == 0u || phys_w == 0u || phys_h == 0u ||
+        tex_stride_elems < tex_w || phys_stride_elems < phys_w || src_max_elems == 0u) {
+        return false;
+    }
+    const uint32_t neg1 = 0u - 1u;
+    if (rotation == 3u) {
+        if (tex_w != phys_h || tex_h != phys_w) return false;
+        if (to_phys) {
+            out.dst_w = phys_w;
+            out.dst_h = phys_h;
+            out.dst_stride = phys_stride_elems;
+            out.src_origin = tex_w - 1u;
+            out.src_step_x = tex_stride_elems;
+            out.src_step_y = neg1;
+        } else {
+            out.dst_w = tex_w;
+            out.dst_h = tex_h;
+            out.dst_stride = tex_stride_elems;
+            out.src_origin = (tex_w - 1u) * phys_stride_elems;
+            out.src_step_x = 0u - phys_stride_elems;
+            out.src_step_y = 1u;
+        }
+    } else if (rotation == 1u) {
+        if (tex_w != phys_h || tex_h != phys_w) return false;
+        if (to_phys) {
+            out.dst_w = phys_w;
+            out.dst_h = phys_h;
+            out.dst_stride = phys_stride_elems;
+            out.src_origin = (tex_h - 1u) * tex_stride_elems;
+            out.src_step_x = 0u - tex_stride_elems;
+            out.src_step_y = 1u;
+        } else {
+            out.dst_w = tex_w;
+            out.dst_h = tex_h;
+            out.dst_stride = tex_stride_elems;
+            out.src_origin = tex_h - 1u;
+            out.src_step_x = phys_stride_elems;
+            out.src_step_y = neg1;
+        }
+    } else if (rotation == 2u) {
+        if (tex_w != phys_w || tex_h != phys_h) return false;
+        if (to_phys) {
+            out.dst_w = phys_w;
+            out.dst_h = phys_h;
+            out.dst_stride = phys_stride_elems;
+            out.src_origin = (tex_h - 1u) * tex_stride_elems + (tex_w - 1u);
+            out.src_step_x = neg1;
+            out.src_step_y = 0u - tex_stride_elems;
+        } else {
+            out.dst_w = tex_w;
+            out.dst_h = tex_h;
+            out.dst_stride = tex_stride_elems;
+            out.src_origin = (phys_h - 1u) * phys_stride_elems + (phys_w - 1u);
+            out.src_step_x = neg1;
+            out.src_step_y = 0u - phys_stride_elems;
+        }
+    } else {
+        return false;
+    }
+    out.src_max_elems = src_max_elems;
+    out.reserved = 0u;
+    return true;
+}
+
+/* Kernel 8 (Wave 2.9q): 2D Linear Rotated IOSurface Blit (4B/px u32, 8x8 WG, hardware bounds-checked).
+ *   buffer(0): src u32[] (RO), buffer(1): dst u32[] (WO), buffer(2): NmBlitRot2DParams (u32[8]), tid: uint2 */
+inline BuiltAirShader build_cs_rot_2d_u32() {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t ti1 = mb.t_int(1);
+    const uint32_t tv2_i32 = mb.t_vec(ti32, 2);
+    const uint32_t tp_dev_i32 = mb.t_ptr(ti32, 1);
+    const uint32_t tfn = mb.t_fn(tv, {tp_dev_i32, tp_dev_i32, tp_dev_i32, tv2_i32});
+
+    const uint32_t c0 = mb.add_const_int(ti32, 0);
+    const uint32_t c1 = mb.add_const_int(ti32, 1);
+    const uint32_t c2 = mb.add_const_int(ti32, 2);
+    const uint32_t c3 = mb.add_const_int(ti32, 3);
+    const uint32_t c4 = mb.add_const_int(ti32, 4);
+    const uint32_t c5 = mb.add_const_int(ti32, 5);
+    const uint32_t c6 = mb.add_const_int(ti32, 6);
+
+    const uint32_t fidx = mb.add_func("nm_rot_2d_u32", tfn, false);
+    mb.begin_func_body(fidx, 3);
+    const uint32_t a_src = mb.mod.functions[fidx].arg_value_ids[0];
+    const uint32_t a_dst = mb.mod.functions[fidx].arg_value_ids[1];
+    const uint32_t a_prm = mb.mod.functions[fidx].arg_value_ids[2];
+    const uint32_t a_tid = mb.mod.functions[fidx].arg_value_ids[3];
+
+    auto bin = [&](uint32_t bb, uint32_t op, uint32_t lhs, uint32_t rhs, uint32_t ty = 0u) -> uint32_t {
+        AirInst i; i.kind = InstKind::BinOp; i.type_id = ty ? ty : ti32; i.opcode = op; i.operands = {lhs, rhs};
+        return mb.emit(fidx, bb, std::move(i), true);
+    };
+    auto load_prm = [&](uint32_t bb, uint32_t ci) -> uint32_t {
+        AirInst g; g.kind = InstKind::Gep; g.type_id = tp_dev_i32; g.aux_type_id = ti32; g.operands = {a_prm, ci};
+        uint32_t p = mb.emit(fidx, bb, std::move(g), true);
+        AirInst l; l.kind = InstKind::Load; l.type_id = ti32; l.operands = {p};
+        return mb.emit(fidx, bb, std::move(l), true);
+    };
+
+    constexpr uint32_t kOpAdd = 0u, kOpMul = 2u, kOpAnd = 10u;
+
+    /* Strict 3-block structured CFG (bb0 -> bb1 / bb2, bb1 -> bb2, bb2 -> ret):
+     * bb0: compute dx, dy, src_idx and check dx < dst_w && dy < dst_h && src_idx < src_max_elems */
+    uint32_t dx = 0, dy = 0;
+    { AirInst ex; ex.kind = InstKind::ExtractElement; ex.type_id = ti32; ex.operands = {a_tid, c0};
+      dx = mb.emit(fidx, 0, std::move(ex), true);
+      AirInst ey; ey.kind = InstKind::ExtractElement; ey.type_id = ti32; ey.operands = {a_tid, c1};
+      dy = mb.emit(fidx, 0, std::move(ey), true); }
+    const uint32_t v_dw = load_prm(0, c0);
+    const uint32_t v_dh = load_prm(0, c1);
+    const uint32_t v_orig = load_prm(0, c3);
+    const uint32_t v_sx = load_prm(0, c4);
+    const uint32_t v_sy = load_prm(0, c5);
+    const uint32_t v_smax = load_prm(0, c6);
+    const uint32_t src_idx = bin(0, kOpAdd, bin(0, kOpAdd, v_orig, bin(0, kOpMul, dx, v_sx)),
+                                 bin(0, kOpMul, dy, v_sy));
+    { AirInst cx; cx.kind = InstKind::Cmp; cx.type_id = ti1; cx.opcode = 36; cx.operands = {dx, v_dw};
+      uint32_t ok_x = mb.emit(fidx, 0, std::move(cx), true);
+      AirInst cy; cy.kind = InstKind::Cmp; cy.type_id = ti1; cy.opcode = 36; cy.operands = {dy, v_dh};
+      uint32_t ok_y = mb.emit(fidx, 0, std::move(cy), true);
+      AirInst cs; cs.kind = InstKind::Cmp; cs.type_id = ti1; cs.opcode = 36; cs.operands = {src_idx, v_smax};
+      uint32_t ok_s = mb.emit(fidx, 0, std::move(cs), true);
+      uint32_t v_ok = bin(0, kOpAnd, bin(0, kOpAnd, ok_x, ok_y, ti1), ok_s, ti1);
+      AirInst br; br.kind = InstKind::Br; br.type_id = tv; br.br_is_cond = true;
+      br.br_cond_val = v_ok; br.br_true_bb = 1; br.br_false_bb = 2;
+      mb.emit(fidx, 0, std::move(br), false); }
+
+    /* bb1: dst[dy * dst_stride + dx] = src[src_idx] */
+    const uint32_t v_dstr = load_prm(1, c2);
+    const uint32_t dst_idx = bin(1, kOpAdd, bin(1, kOpMul, dy, v_dstr), dx);
+    uint32_t val = 0;
+    { AirInst g; g.kind = InstKind::Gep; g.type_id = tp_dev_i32; g.aux_type_id = ti32; g.operands = {a_src, src_idx};
+      uint32_t ps = mb.emit(fidx, 1, std::move(g), true);
+      AirInst l; l.kind = InstKind::Load; l.type_id = ti32; l.operands = {ps};
+      val = mb.emit(fidx, 1, std::move(l), true); }
+    { AirInst g; g.kind = InstKind::Gep; g.type_id = tp_dev_i32; g.aux_type_id = ti32; g.operands = {a_dst, dst_idx};
+      uint32_t pd = mb.emit(fidx, 1, std::move(g), true);
+      AirInst st; st.kind = InstKind::Store; st.type_id = tv; st.operands = {pd, val};
+      mb.emit(fidx, 1, std::move(st), false); }
+    { AirInst br; br.kind = InstKind::Br; br.type_id = tv; br.br_is_cond = false; br.br_true_bb = 2;
+      mb.emit(fidx, 1, std::move(br), false); }
+
+    /* bb2: ret void */
+    { AirInst ret; ret.kind = InstKind::Ret; ret.type_id = tv; mb.emit(fidx, 2, std::move(ret), false); }
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "nm_rot_2d_u32";
+    ep.reqd_workgroup_size[0] = 8;
+    ep.reqd_workgroup_size[1] = 8;
+    ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {
+        make_buf_arg(0, 0, 1, NM_AIR_ACCESS_READ, 0, 4),
+        make_buf_arg(1, 1, 1, NM_AIR_ACCESS_WRITE, 0, 4),
+        make_buf_arg(2, 2, 1, NM_AIR_ACCESS_READ, 32, 4),
+        make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+    };
+    mb.mod.entries.push_back(ep);
+    mb.mod.precompute_type_layouts();
+    return {std::move(mb.mod), std::move(ep)};
+}
+
 /* Depth/Stencil-only pass empty Fragment Shader (when MTLRenderPipelineDescriptor.fragmentFunction == nil).
  * Emits zero color outputs so early-Z / stencil rasterization updates depth/stencil attachments natively. */
 inline BuiltAirShader build_fs_empty_depth_only() {

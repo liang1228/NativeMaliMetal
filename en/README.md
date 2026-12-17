@@ -2,7 +2,7 @@
 
 > **Language**: [简体中文](../README.md) | English
 
-Native Darwin `arm64e` Metal V2 graphics driver and shader compiler stack (`NativeMaliMetalV2.bundle`) targeting ARM **Immortalis-G925 MC16** (Mali Valhall / CSF `PAN_ARCH=13`, `GPU_ID=0xd8300015`, Xiaomi XRING O1). Zero runtime Vulkan, `metal2vulkan`, or `libLLVM` dependency; folds all `v3.2` universal optimizations directly into source.
+Native Darwin `arm64e` Metal V2 graphics driver and shader compiler stack (`NativeMaliMetalV2.bundle`) targeting ARM **Immortalis-G925 MC16** (Mali Valhall / CSF `PAN_ARCH=13`, `GPU_ID=0xd8300015`, Xiaomi XRING O1). Zero runtime Vulkan, `metal2vulkan`, or `libLLVM` dependency; folds `v3.2` and `Wave 2.9q..3.0h` universal optimizations (360-degree portrait fix, P1-1..P1-4 smoothness, Defect A2 queue sync, M1/M2 flicker cure, 1 MiB WC small-buffer slab suballocator, and CB hot-path trim) directly into source.
 
 ## Layered Architecture
 
@@ -28,7 +28,7 @@ export MESA_BUILD_DIR=/path/to/mesa-host-asserts
 python3 -B tools/run_host_tdd.py
 ```
 
-Runs all 7 core suites (`test_mali_air_to_valhall`, `test_nm_valhall_cache`, `test_csf_mali_v13`, `test_nm_mali_runtime`, `test_snapopt_unit`, `test_metal_opt_v2`, `test_metal_opt_v32`) and enforces `has_assert_fail == true` with zero runtime `vulkan`/`panvk`/`metal2vulkan`/`libLLVM` shared-library references.
+Runs all 11 core and regression suites (`test_mali_air_to_valhall`, `test_nm_valhall_cache`, `test_csf_mali_v13`, `test_nm_mali_runtime`, `test_snapopt_unit`, `test_metal_opt_v2`, `test_metal_opt_v32`, `test_wave29q_mali_portrait`, `test_wave30c_metal_smooth`, `test_wave30e_metal_queue_sync`, `test_wave30h_metal_opt`) and enforces `has_assert_fail == true` with zero runtime `vulkan`/`panvk`/`metal2vulkan`/`libLLVM` shared-library references.
 
 ## Related Repositories
 

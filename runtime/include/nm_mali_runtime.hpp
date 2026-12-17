@@ -15,6 +15,7 @@
 #include "nm_mali_small_handle_set.hpp"
 #include "nm_mali_ycbcr.hpp"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -57,6 +58,11 @@ public:
     }
     virtual std::string last_alloc_error() const { return {}; }
     virtual bool import_host_bo(void *user_ptr, uint64_t size, bool read_only, NmGpuAllocation &out) = 0;
+    /* Wave 3.0c P1-1: opt-in seed-tracked IOSurface import flag (defaults cleanly to import_host_bo) */
+    virtual bool import_host_bo_ex(void *user_ptr, uint64_t size, bool read_only,
+                                   bool /*seed_tracked*/, NmGpuAllocation &out) {
+        return import_host_bo(user_ptr, size, read_only, out);
+    }
     virtual void free_bo(const NmGpuAllocation &bo) = 0;
     virtual bool sync_cpu_to_gpu(const NmGpuAllocation &bo, uint64_t offset, uint64_t size) = 0;
     virtual bool sync_gpu_to_cpu(const NmGpuAllocation &bo, uint64_t offset, uint64_t size) = 0;
@@ -82,6 +88,7 @@ class NmMaliDevice;
 class NmMaliHeap;
 class NmMaliBuffer;
 struct NmImportedIosurfaceBo;
+struct NmSmallBufSlab;
 
 class NmMaliTexture;
 class NmMaliCommandBuffer;
@@ -112,6 +119,8 @@ struct NmTextureDescriptor {
         NM_MALI_CSF_SWIZZLE_R, NM_MALI_CSF_SWIZZLE_G,
         NM_MALI_CSF_SWIZZLE_B, NM_MALI_CSF_SWIZZLE_A
     };
+    /* Wave 2.9q: Apple private MTLTextureRotation (0=None, 1=90, 2=180, 3=270 QuartzCore Portrait) */
+    uint8_t rotation = 0u;
 };
 
 enum class NmBlitAspect : uint32_t {
@@ -270,6 +279,10 @@ struct NmDeviceTelemetry {
     uint64_t oom_iosurf_purges = 0;
     uint64_t ycbcr_cache_hits = 0;
     uint64_t ycbcr_conv_us = 0;
+    /* Wave 3.0h Small-Buffer 1 MiB WC Slab Suballocator telemetry */
+    uint64_t small_buf_slab_hits = 0;
+    uint64_t small_buf_slab_reuses = 0;
+    uint64_t small_buf_slab_allocs = 0;
 };
 
 /* Wave 2.3 SnapOpt §4.3 P2: RAII Bindless Slot Guard with weak_ptr<atomic<bool>> alive token (anti-UAF) */
@@ -393,7 +406,10 @@ public:
                  uint64_t logical_len,
                  uint64_t page_offset = 0u,
                  std::shared_ptr<NmMaliHeap> heap_owner = nullptr,
-                 std::function<void()> deallocator = nullptr);
+                 std::function<void()> deallocator = nullptr,
+                 std::shared_ptr<NmSmallBufSlab> slab_owner = nullptr,
+                 uint32_t slab_offset = 0u,
+                 uint8_t slab_class = 0u);
     ~NmMaliBuffer();
 
     uint64_t gpu_va() const { return alloc_.gpu_va + page_offset_; }
@@ -401,6 +417,11 @@ public:
     uint64_t length() const { return logical_len_; }
     const NmGpuAllocation &allocation() const { return alloc_; }
     bool is_host_imported() const { return alloc_.host_imported; }
+    bool is_slab_suballocated() const noexcept { return slab_owner_ != nullptr; }
+    uint64_t bo_sync_offset() const noexcept { return slab_owner_ ? uint64_t(slab_offset_) : page_offset_; }
+    const NmGpuAllocation &sync_allocation() const noexcept;
+    bool sync_cpu_to_gpu(uint64_t offset, uint64_t size) const;
+    bool sync_gpu_to_cpu(uint64_t offset, uint64_t size) const;
     void did_modify_range(uint64_t offset, uint64_t size);
     bool is_complete() const;
     void wait_until_complete() const;
@@ -420,6 +441,9 @@ private:
     uint64_t page_offset_ = 0u;
     std::shared_ptr<NmMaliHeap> heap_owner_;
     std::function<void()> deallocator_;
+    std::shared_ptr<NmSmallBufSlab> slab_owner_;
+    uint32_t slab_offset_ = 0u;
+    uint8_t slab_class_ = 0u;
 };
 
 class NmMaliTexture : public std::enable_shared_from_this<NmMaliTexture> {
@@ -478,6 +502,7 @@ public:
     uint32_t parent_relative_slice() const { return first_layer_; }
     uint32_t format() const { return view_format_ ? view_format_ : desc_.format; }
     uint32_t base_format() const { return desc_.format; }
+    uint8_t rotation() const { return desc_.rotation; }
     NmStorageMode storage_mode() const { return desc_.storage_mode; }
     uint32_t tiling() const { return tiling_; }
     bool is_afbc() const { return tiling_ == NM_MALI_CSF_TILING_AFBC_16X16; }
@@ -529,6 +554,7 @@ public:
     uint32_t iosurface_id() const { return iosurface_id_; }
     uint64_t host_alias_va() const { return host_alias_va_; }
     bool sync_iosurface_if_dirty();
+    void sync_iosurface_for_bindless_if_dirty();
     void mark_gpu_wrote_iosurface();
 
     /* Wave 2.5 V3.1: Bi-planar YCbCr -> RGB seed-tracked shadow conversion */
@@ -568,7 +594,27 @@ public:
     void set_surface_use_hooks(std::shared_ptr<SurfaceUseHooks> hooks) { surface_use_hooks_ = std::move(hooks); }
     const std::shared_ptr<SurfaceUseHooks> &surface_use_hooks() const { return surface_use_hooks_; }
 
-    /* Sync unaligned backing buffer <-> 64B-aligned shadow GPU BO */
+    /* Wave 2.9q: GPU-accelerated rotated IOSurface physical backing (zero-copy imported scanout BO) */
+    struct NmRotatedPhysState {
+        std::shared_ptr<NmImportedIosurfaceBo> phys_bo;
+        uint64_t phys_plane_offset = 0u;
+        uint32_t phys_bpr = 0u;
+        uint32_t phys_w = 0u;
+        uint32_t phys_h = 0u;
+        uint64_t phys_avail_bytes = 0u;
+        std::atomic<bool> needs_in{true};
+        std::atomic<uint32_t> last_gpu_written_seed{0u};
+        std::atomic<uint64_t> last_gpu_write_gen{0u};
+        std::atomic<bool> has_gpu_written{false};
+    };
+    void set_rotated_phys_state(std::shared_ptr<NmRotatedPhysState> st) { rot_phys_state_ = std::move(st); }
+    const std::shared_ptr<NmRotatedPhysState> &rotated_phys_state() const { return rot_phys_state_; }
+    bool has_gpu_rot_backing() const;
+    bool needs_gpu_rot_in(bool &out_dirty_alias);
+    void mark_gpu_rot_synced_in();
+    void mark_gpu_rot_written();
+
+    /* Sync unaligned backing buffer / IOSurface <-> 64B-aligned shadow GPU BO (bounds-safe & rotation-aware) */
     void sync_shadow_in();
     void sync_shadow_out();
 
@@ -640,6 +686,7 @@ private:
     uint32_t last_synced_seed_ = 0u;
     bool has_synced_once_ = false;
     std::shared_ptr<NmImportedIosurfaceBo> iosurf_bo_holder_;
+    std::shared_ptr<NmRotatedPhysState> rot_phys_state_;
     std::shared_ptr<YcbcrSource> ycbcr_source_;
     std::shared_ptr<SurfaceUseHooks> surface_use_hooks_;
     std::atomic<uint32_t> bindless_slot_{0u};
@@ -716,6 +763,28 @@ struct NmDescSlab {
     ~NmDescSlab();
 };
 
+/* Wave 3.0h: Ref-counted 1 MiB WC small-buffer suballocation slab (256B..64KiB, 9 Po2 classes).
+ * Every live slab-backed NmMaliBuffer holds a shared_ptr<NmSmallBufSlab>, preventing VM_UNMAP
+ * or slot reuse while in-flight CBs (keep_bufs) or texture views reference the buffer. */
+struct NmSmallBufSlab {
+    static constexpr uint64_t kSlabBytes        = 1024ULL * 1024ULL;
+    static constexpr uint64_t kMinSlotBytes     = 256ULL;
+    static constexpr uint64_t kMaxSuballocBytes = 64ULL * 1024ULL;
+    static constexpr uint32_t kNumClasses       = 9u; /* 256B..64KiB */
+
+    std::shared_ptr<INmMaliBackend> backend;
+    std::weak_ptr<NmMaliDevice> dev_weak;
+    NmGpuAllocation bo{};
+    uint64_t bump_cursor = 0u;
+    uint32_t live_allocs = 0u;
+    uint16_t free_class_mask = 0u;
+    uint8_t lane = 0u; /* 0 = zero-init lane, 1 = uninit/init-data lane */
+    bool zero_fresh = false;
+    bool active_in_pool = true;
+    std::array<std::vector<uint32_t>, kNumClasses> free_offsets;
+    ~NmSmallBufSlab();
+};
+
 /* Wave 2.4 Smoothness v2: Ref-counted imported IOSurface GPU BO with strict teardown order
  * (invalidate_seed + forget_alias + free_bo BEFORE releasing CFRetain owner_guard). */
 struct NmImportedIosurfaceBo {
@@ -725,6 +794,7 @@ struct NmImportedIosurfaceBo {
     uint64_t host_alias_va = 0u;
     uint32_t iosurface_id = 0u;
     bool writable = false;
+    bool seed_tracked = false;
     std::shared_ptr<void> owner_guard;
     ~NmImportedIosurfaceBo();
 };
@@ -833,12 +903,32 @@ private:
     struct BoundTgMem { uint32_t slot; uint32_t length; };
     struct UsedTex { std::shared_ptr<NmMaliTexture> tex; bool read; bool write; };
 
+    static constexpr uint32_t kMaxBufSlots = 31u;
+    static constexpr uint32_t kMaxSmpSlots = 16u;
+    static constexpr uint32_t kInlineTexCap = 16u;
+    struct BufSlot { std::shared_ptr<NmMaliBuffer> buf; uint64_t offset = 0u; };
+    struct SmpSlot {
+        std::shared_ptr<NmMaliSampler> smp;
+        bool has_lod_override = false;
+        float lod_min = 0.0f;
+        float lod_max = 31.0f;
+    };
+
+    void populate_recorded_bindings_impl(void *op_ptr,
+                                         bool first_piece, bool last_piece) const;
+
     NmMaliCommandBuffer &cb_;
     std::shared_ptr<NmMaliComputePipeline> pso_;
-    std::vector<BoundBuf> bufs_;
+    BufSlot buf_slots_[kMaxBufSlots]{};
+    uint32_t buf_mask_ = 0u;
+    std::vector<BoundBuf> buf_overflow_;
     std::vector<NmInlineBytesBinding> inline_bufs_;
-    std::vector<BoundTex> texs_;
-    std::vector<BoundSmp> smps_;
+    BoundTex tex_inline_[kInlineTexCap]{};
+    uint32_t tex_count_ = 0u;
+    std::vector<BoundTex> tex_overflow_;
+    SmpSlot smp_slots_[kMaxSmpSlots]{};
+    uint16_t smp_mask_ = 0u;
+    std::vector<BoundSmp> smp_overflow_;
     std::vector<BoundTgMem> tg_mems_;
     std::vector<UsedTex> used_texs_;
     std::vector<std::shared_ptr<NmMaliBuffer>> used_bufs_;
@@ -1248,6 +1338,7 @@ public:
     void record_compute(RecordedCompute op);
     void record_render_pass(RecordedRenderPass op);
     bool uses_resource(uint64_t bo_handle, uint32_t iosurface_id, uint64_t host_alias_va) const;
+    bool uses_buffer_va(uint64_t gpu_va) const { return gpu_va != 0u && used_buffer_vas_.contains(gpu_va); }
     std::shared_ptr<NmMaliDevice> device() const { return dev_; }
 
 private:
@@ -1261,6 +1352,7 @@ private:
     std::weak_ptr<NmMaliQueueState> queue_state_;
     std::vector<RecordedOp> ops_;
     NmSmallHandleSet<uint64_t, 32u> used_bo_handles_;
+    NmSmallHandleSet<uint64_t, 32u> used_buffer_vas_;
     NmSmallHandleSet<uint32_t, 32u> used_iosurface_ids_;
     NmSmallHandleSet<uint64_t, 32u> used_host_aliases_;
     std::mutex surface_use_mu_;
@@ -1270,6 +1362,7 @@ private:
     std::vector<std::function<void(NmMaliCommandBuffer &)>> scheduled_handlers_;
     std::vector<std::function<void(NmMaliCommandBuffer &)>> completed_handlers_;
     bool scheduled_fired_ = false;
+    std::atomic<bool> scheduled_fired_atomic_{false};
     bool completed_fired_ = false;
     bool completed_handlers_done_ = false;
     bool commit_submitted_ = false;
@@ -1310,6 +1403,8 @@ struct NmMaliQueueState : public std::enable_shared_from_this<NmMaliQueueState> 
     NmGpuAllocation geom_buf_bo{};
     NmGpuAllocation sample_pos_bo{};
     NmGpuAllocation arena_bo{};
+    /* Wave 3.0c P1-2: cached WB staging buffer for CSF/descriptor assembly before 1 sequential WC memcpy */
+    std::vector<uint8_t> arena_shadow_buf;
 
     /* Wave 2.4 v2: Persistent worker-thread-only batch scratch containers (0 per-CB heap churn!) */
     struct OpTelemetryNote {
@@ -1419,7 +1514,9 @@ public:
         std::function<uint32_t()> seed_reader,
         bool is_scanout,
         std::string &err,
-        std::shared_ptr<void> owner_guard = nullptr);
+        std::shared_ptr<void> owner_guard = nullptr,
+        uint32_t surface_plane_width = 0u,
+        uint32_t surface_plane_height = 0u);
     std::shared_ptr<NmMaliTexture> new_texture_from_ycbcr_iosurface(
         const NmYcbcrFormatSpec &ycbcr_spec,
         NmYcbcrMatrix matrix,
@@ -1478,7 +1575,10 @@ public:
     std::shared_ptr<NmMaliComputePipeline> get_mipmap_downsample_2d_pso(std::string &err);
     std::shared_ptr<NmMaliComputePipeline> get_yflip_inplace_u32_pso(std::string &err);
     std::shared_ptr<NmMaliComputePipeline> get_yflip_inplace_u8_pso(std::string &err);
+    std::shared_ptr<NmMaliComputePipeline> get_rot_2d_u32_pso(std::string &err);
     std::shared_ptr<NmUploadedShaderBo> get_empty_depth_only_fs(std::string &err);
+    uint64_t rotated_gpu_blits() const { return rotated_gpu_blits_.load(std::memory_order_relaxed); }
+    void note_rotated_gpu_blit() { rotated_gpu_blits_.fetch_add(1u, std::memory_order_relaxed); }
     bool get_or_compile_blend_shader(uint32_t color_format,
                                      uint32_t rt_idx,
                                      uint32_t nr_samples,
@@ -1543,12 +1643,21 @@ public:
     void note_partial_bbox_pass(uint64_t tiles_saved);
     NmMaliCommandBuffer::RecordedRenderPass acquire_recorded_rp();
     void recycle_recorded_rp(NmMaliCommandBuffer::RecordedRenderPass &&r);
+    NmMaliCommandBuffer::RecordedCompute acquire_recorded_compute();
+    void recycle_recorded_compute(NmMaliCommandBuffer::RecordedCompute &&c);
+    void release_small_buf_slab_slot(const std::shared_ptr<NmSmallBufSlab> &slab,
+                                     uint32_t offset, uint8_t cls) noexcept;
+    bool purge_idle_small_buf_slabs();
+    void set_cb_error_callback(std::function<void(NmMaliCommandBuffer &)> fn);
+    void notify_cb_error(NmMaliCommandBuffer &cb);
 
     /* Phase 5: Device-level shared IOSurface seed & seedSynced alias tracking across texture views */
     bool check_and_mark_iosurface_seed(uint32_t surface_id, uint32_t cur_seed);
     bool register_iosurface_alias_once(uint64_t alias);
     void invalidate_iosurface_seed(uint32_t surface_id);
     void forget_iosurface_alias(uint64_t alias);
+    uint64_t bump_iosurface_gpu_write_gen(uint32_t surface_id);
+    uint64_t get_iosurface_gpu_write_gen(uint32_t surface_id);
 
     /* Device-persistent Mali v13 TILER_HEAP descriptor (1:1 with backend tiler_heap_ctx_va,
      * initialized once and mutated in-place by Mali CSF hardware across all queues & render passes). */
@@ -1596,6 +1705,13 @@ private:
     bool alloc_desc_slab_region(uint64_t desc_bytes,
                                 std::shared_ptr<NmDescSlab> &out_slab,
                                 uint64_t &out_offset);
+    bool alloc_small_buf_from_slab(uint64_t length,
+                                   bool zero_init,
+                                   std::shared_ptr<NmSmallBufSlab> &out_slab,
+                                   uint32_t &out_offset,
+                                   uint32_t &out_slot_bytes,
+                                   uint8_t &out_cls,
+                                   bool &out_needs_zero);
     uint64_t flush_bindless_dirty_ranges_locked() const;
     std::shared_ptr<NmUploadedShaderBo> compile_and_upload_fn(
         const NmMaliFunction &fn,
@@ -1656,6 +1772,7 @@ private:
     std::shared_ptr<NmMaliComputePipeline> mipmap_downsample_2d_;
     std::shared_ptr<NmMaliComputePipeline> yflip_inplace_u32_;
     std::shared_ptr<NmMaliComputePipeline> yflip_inplace_u8_;
+    std::shared_ptr<NmMaliComputePipeline> rot_2d_u32_;
     std::shared_ptr<NmUploadedShaderBo> empty_depth_only_fs_;
 
     std::atomic<uint64_t> next_fence_id_{1u};
@@ -1697,7 +1814,10 @@ private:
 
     std::mutex iosurf_seed_mu_;
     std::unordered_map<uint32_t, uint32_t> iosurf_cleaned_seeds_;
+    std::unordered_map<uint32_t, uint64_t> iosurf_gpu_write_gen_;
     std::unordered_set<uint64_t> iosurf_registered_aliases_;
+    std::atomic<uint64_t> next_iosurf_gpu_write_gen_{1u};
+    std::atomic<uint64_t> rotated_gpu_blits_{0u};
 
     std::mutex tiler_heap_desc_mu_;
     NmGpuAllocation tiler_heap_desc_bo_{};
@@ -1804,6 +1924,19 @@ private:
     /* Wave 2.4 v2: 8-slot RecordedRenderPass capacity recycler (eliminates per-draw/per-RP vector growth!) */
     std::mutex rp_recycle_mu_;
     std::vector<NmMaliCommandBuffer::RecordedRenderPass> rp_recycle_pool_;
+    /* Wave 3.0h: 16-slot RecordedCompute capacity recycler (eliminates per-dispatch vector heap churn!) */
+    std::mutex cs_recycle_mu_;
+    std::vector<NmMaliCommandBuffer::RecordedCompute> cs_recycle_pool_;
+    /* Wave 3.0h: 1 MiB WC Small-Buffer Slab Suballocator (2 lanes: 0=zero-init, 1=uninit/init-data) */
+    static constexpr size_t kMaxIdleSmallBufSlabsPerLane = 2u;
+    std::mutex small_buf_slab_mu_;
+    std::array<std::vector<std::shared_ptr<NmSmallBufSlab>>, 2u> small_buf_slabs_;
+    std::atomic<uint64_t> small_buf_slab_hits_{0};
+    std::atomic<uint64_t> small_buf_slab_reuses_{0};
+    std::atomic<uint64_t> small_buf_slab_allocs_{0};
+    /* Wave 3.0h: Device-level CB error callback (avoids per-CB closure alloc on 99.9% of commits) */
+    mutable std::mutex cb_err_cb_mu_;
+    std::function<void(NmMaliCommandBuffer &)> cb_error_cb_;
 
     std::atomic<uint64_t> iosurface_bo_cache_hits_{0};
     std::atomic<uint64_t> pso_cache_hits_{0};

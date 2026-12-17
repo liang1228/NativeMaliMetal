@@ -1705,7 +1705,7 @@ bool test_phase5_unified_chained_batch() {
             "REQ_RESOURCE.fragment",
             "HEAP_SET",
             "RUN_COMPUTE.x_axis",
-            "FLUSH_CACHE2.clean_invalidate_l2.clean_invalidate_lsc.invalidate_other",
+            "FLUSH_CACHE2.nop_l2.clean_invalidate_lsc.invalidate_other",
             "HEAP_OPERATION.vt_start",
             "RUN_IDVS2.early",
             "FINISH_TILING",

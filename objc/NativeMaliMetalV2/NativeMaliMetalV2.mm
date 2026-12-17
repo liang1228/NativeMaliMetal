@@ -1584,8 +1584,17 @@ static bool b3a8PlanesFallback(IOSurfaceRef surface, size_t allocation, size_t p
     return true;
 }
 
+static uint8_t nmv2ReadDescriptorRotation(MTLTextureDescriptor *descriptor) {
+    if (!descriptor) return 0u;
+    static SEL sRotSel = sel_registerName("rotation");
+    if (![descriptor respondsToSelector:sRotSel]) return 0u;
+    const NSUInteger rot = reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(descriptor, sRotSel);
+    return (rot > 255u) ? 255u : static_cast<uint8_t>(rot);
+}
+
 NmTextureDescriptor mtlTexDescToNm(MTLTextureDescriptor *descriptor) {
     NmTextureDescriptor td{};
+    td.rotation = nmv2ReadDescriptorRotation(descriptor);
     td.width = static_cast<uint32_t>(descriptor.width ? descriptor.width : 1u);
     td.height = static_cast<uint32_t>(descriptor.height ? descriptor.height : 1u);
     td.format = mtlPixelFormatToCsf(descriptor.pixelFormat);
@@ -2203,7 +2212,7 @@ static uint64_t nmv2SamplerResourceID(NativeMaliMetalV2Device *dev, const std::s
 - (MTLStorageMode)storageMode { return _impl ? nmStorageModeToMtl(_impl->storage_mode()) : MTLStorageModeShared; }
 - (BOOL)isFramebufferOnly { return NO; }
 - (BOOL)isDrawable { return NO; }
-- (NSUInteger)rotation { return 0u; }
+- (NSUInteger)rotation { return _impl ? static_cast<NSUInteger>(_impl->rotation()) : 0u; }
 - (MTLTextureSwizzleChannels)swizzle {
     if (!_impl || !_impl->has_swizzle()) return MTLTextureSwizzleChannelsDefault;
     return MTLTextureSwizzleChannelsMake(
@@ -2848,7 +2857,12 @@ static bool nmv2ArgDescTypeSizeAlign(MTLDataType dt,
         return;
     }
     if (![(id)texture isKindOfClass:[NMV2Texture class]]) return;
-    const uint64_t rid = [(NMV2Texture *)texture gpuResourceID]._impl;
+    NMV2Texture *nmTex = (NMV2Texture *)texture;
+    /* Wave 3.0c P1-1: flush dirty CPU-modified IOSurface when bound via bindless ArgumentEncoder */
+    if (nmTex->_impl) {
+        nmTex->_impl->sync_iosurface_for_bindless_if_dirty();
+    }
+    const uint64_t rid = [nmTex gpuResourceID]._impl;
     [self _writeHandle:rid expectedKind:NM_MALI_ARGBUF_TEXTURE atIndex:index];
 }
 
@@ -5194,19 +5208,20 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
             snprintf(msg, sizeof(msg), "V2_CMT n=%llu", static_cast<unsigned long long>(n));
             gDiagLink.streamText(msg, 0x7ffeu);
         }
-        const bool isPoster = (getprogname() && strstr(getprogname(), "Poster") != nullptr);
-        const bool isIconSvc = (getprogname() && strcmp(getprogname(), "iconservicesagent") == 0);
-        const bool isPhotos = (getprogname() && strcmp(getprogname(), "Photos") == 0);
+        static const bool isPoster = (getprogname() && strstr(getprogname(), "Poster") != nullptr);
+        static const bool isIconSvc = (getprogname() && strcmp(getprogname(), "iconservicesagent") == 0);
+        static const bool isPhotos = (getprogname() && strcmp(getprogname(), "Photos") == 0);
         const bool reportStat = isBB
             ? (n == 1u || n == 25u || n == 100u || n == 300u || n == 800u || n == 1500u || n == 3000u)
             : (isPoster ? (n == 1u || n == 2u || n == 5u || n == 10u || n == 25u || n == 50u || n == 100u)
                         : (isIconSvc ? (n == 1u || n == 25u || n == 100u || n == 200u || n == 400u || n == 600u || n == 800u || n == 1000u || n == 1400u)
                                      : (isWatched && (n == 1u || n == 25u || n == 100u || n == 200u || n == 400u))));
-        auto devPtr = isBB ? gBackboarddDev.lock() : gProcessDev.lock();
-        auto bePtr = gProcessBackend.lock();
         const bool probePosterPx = isPoster && ((n >= 11u && n <= 16u) || n == 20u);
-        NMV2Texture *posterTex = probePosterPx ? _posterTargetTex : nil;
-        _impl->add_completed_handler([devPtr, bePtr, n, reportStat, isBB, isPoster, isIconSvc, isPhotos, probePosterPx, posterTex](NmMaliCommandBuffer &cb) {
+        if (reportStat || probePosterPx) {
+            auto devPtr = isBB ? gBackboarddDev.lock() : gProcessDev.lock();
+            auto bePtr = gProcessBackend.lock();
+            NMV2Texture *posterTex = probePosterPx ? _posterTargetTex : nil;
+            _impl->add_completed_handler([devPtr, bePtr, n, reportStat, isBB, probePosterPx, posterTex](NmMaliCommandBuffer &cb) {
             const bool isErr = (cb.status() == NmCommandBufferStatus::Error);
             if (probePosterPx) {
                 const uint64_t t0 = gProfInitUs.load(std::memory_order_relaxed);
@@ -5292,20 +5307,9 @@ static MTLFunctionType airStageToMtlFunctionType(uint32_t stage) {
                     }
                 }
             }
-            if (isErr) {
-                static std::atomic<uint32_t> sCbErr{0u};
-                if (sCbErr.fetch_add(1u) < 6u) {
-                    char msg[64];
-                    std::string em = cb.last_error();
-                    snprintf(msg, sizeof(msg), "V2_ERR cb %.50s", em.c_str());
-                    gDiagLink.streamText(msg, 0x7ffeu);
-                    if (em.size() > 50u) {
-                        snprintf(msg, sizeof(msg), "V2_ERR2 cb %.50s", em.c_str() + 50u);
-                        gDiagLink.streamText(msg, 0x7ffeu);
-                    }
-                }
-            }
-        });
+            (void)isErr;
+            });
+        }
     }
     _impl->commit();
 }
@@ -5764,6 +5768,21 @@ static char sNmv2MemoryReleaseKey;
      * Eliminates +41..+57/sec BO_IMPORT Belady LRU thrash when rotating 40-100+ UI/danmaku
      * layers + CVPixelBufferPool 1080P video frames simultaneously (OOM-purged on pressure). */
     _dev->set_iosurface_idle_limits(128u, 192ULL * 1024ULL * 1024ULL);
+    if (gDiagLink.port != 0u) {
+        _dev->set_cb_error_callback([](NmMaliCommandBuffer &cb) {
+            static std::atomic<uint32_t> sCbErr{0u};
+            if (sCbErr.fetch_add(1u) < 6u) {
+                char msg[64];
+                std::string em = cb.last_error();
+                snprintf(msg, sizeof(msg), "V2_ERR cb %.50s", em.c_str());
+                gDiagLink.streamText(msg, 0x7ffeu);
+                if (em.size() > 50u) {
+                    snprintf(msg, sizeof(msg), "V2_ERR2 cb %.50s", em.c_str() + 50u);
+                    gDiagLink.streamText(msg, 0x7ffeu);
+                }
+            }
+        });
+    }
     gProcessDev = _dev;
     if (isBackboarddProcess()) {
         gBackboarddDev = _dev;
@@ -6174,7 +6193,7 @@ static char sNmv2MemoryReleaseKey;
         const MTLTextureUsage u = descriptor.usage;
         const bool wantsWrite = (u != MTLTextureUsageUnknown) &&
                                 ((u & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
-        if (plane != 0u || planes < 2u || wantsWrite) {
+        if (plane != 0u || planes < 2u || wantsWrite || nmv2ReadDescriptorRotation(descriptor) != 0u) {
             return nil;
         }
         const uint32_t reqW = static_cast<uint32_t>(descriptor.width ? descriptor.width : IOSurfaceGetWidthOfPlane(iosurface, 0u));
@@ -6202,6 +6221,8 @@ static char sNmv2MemoryReleaseKey;
             [surfGuard, iosurface]() -> uint32_t { return IOSurfaceGetSeed(iosurface); },
             [surfGuard, iosurface](nm::mali::rt::NmYcbcrLockedPlanes &lp) -> bool {
                 if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != KERN_SUCCESS) return false;
+                const void *root_base = IOSurfaceGetBaseAddress(iosurface);
+                const size_t alloc_sz = IOSurfaceGetAllocSize(iosurface);
                 lp.plane0 = static_cast<const uint8_t *>(IOSurfaceGetBaseAddressOfPlane(iosurface, 0u));
                 lp.plane0_bpr = static_cast<uint32_t>(IOSurfaceGetBytesPerRowOfPlane(iosurface, 0u));
                 lp.plane0_w = static_cast<uint32_t>(IOSurfaceGetWidthOfPlane(iosurface, 0u));
@@ -6210,10 +6231,19 @@ static char sNmv2MemoryReleaseKey;
                 lp.plane1_bpr = static_cast<uint32_t>(IOSurfaceGetBytesPerRowOfPlane(iosurface, 1u));
                 lp.plane1_w = static_cast<uint32_t>(IOSurfaceGetWidthOfPlane(iosurface, 1u));
                 lp.plane1_h = static_cast<uint32_t>(IOSurfaceGetHeightOfPlane(iosurface, 1u));
-                if (!lp.plane0 || !lp.plane1) {
+                if (!root_base || alloc_sz == 0u || !lp.plane0 || !lp.plane1) {
                     (void)IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
                     return false;
                 }
+                const uintptr_t rb = reinterpret_cast<uintptr_t>(root_base);
+                const uintptr_t p0 = reinterpret_cast<uintptr_t>(lp.plane0);
+                const uintptr_t p1 = reinterpret_cast<uintptr_t>(lp.plane1);
+                if (p0 < rb || (p0 - rb) >= alloc_sz || p1 < rb || (p1 - rb) >= alloc_sz) {
+                    (void)IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+                    return false;
+                }
+                lp.plane0_avail_bytes = static_cast<uint64_t>(alloc_sz - (p0 - rb));
+                lp.plane1_avail_bytes = static_cast<uint64_t>(alloc_sz - (p1 - rb));
                 return true;
             },
             [surfGuard, iosurface]() {
@@ -6253,6 +6283,10 @@ static char sNmv2MemoryReleaseKey;
     void *plane_addr = planes ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane) : root_base;
     size_t bpr = planes ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
                         : IOSurfaceGetBytesPerRow(iosurface);
+    size_t plane_w = planes ? IOSurfaceGetWidthOfPlane(iosurface, plane)
+                            : IOSurfaceGetWidth(iosurface);
+    size_t plane_h = planes ? IOSurfaceGetHeightOfPlane(iosurface, plane)
+                            : IOSurfaceGetHeight(iosurface);
     size_t alloc_sz = IOSurfaceGetAllocSize(iosurface);
     uint32_t sid = IOSurfaceGetID(iosurface);
     (void)IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
@@ -6303,7 +6337,8 @@ static char sNmv2MemoryReleaseKey;
     auto t = _dev->new_texture_from_iosurface_planar(
         td, root_base, static_cast<uint64_t>(alloc_sz), plane_offset, static_cast<uint32_t>(bpr), sid,
         [surfGuard, iosurface]() -> uint32_t { return IOSurfaceGetSeed(iosurface); },
-        is_scanout, err, surfGuard);
+        is_scanout, err, surfGuard,
+        static_cast<uint32_t>(plane_w), static_cast<uint32_t>(plane_h));
     if (!t) {
         CFRelease(iosurface);
         if (gDiagLink.port != 0u) {
@@ -7646,7 +7681,8 @@ extern "C" __attribute__((visibility("default"))) size_t nmv2_format_telemetry_j
         "\"indirect_draws\":%llu,\"indirect_dispatches\":%llu,"
         "\"ycbcr_textures\":%llu,\"ycbcr_conversions\":%llu,\"ycbcr_seed_skips\":%llu,"
         "\"surface_use_acquires\":%llu,\"surface_use_releases\":%llu,\"oom_iosurf_purges\":%llu,"
-        "\"ycbcr_cache_hits\":%llu,\"ycbcr_conv_us\":%llu}",
+        "\"ycbcr_cache_hits\":%llu,\"ycbcr_conv_us\":%llu,"
+        "\"small_buf_slab_hits\":%llu,\"small_buf_slab_reuses\":%llu,\"small_buf_slab_allocs\":%llu}",
         static_cast<unsigned long long>(t.submits_render),
         static_cast<unsigned long long>(t.submits_hw_batch),
         static_cast<unsigned long long>(t.chained_ops_total),
@@ -7680,6 +7716,9 @@ extern "C" __attribute__((visibility("default"))) size_t nmv2_format_telemetry_j
         static_cast<unsigned long long>(t.surface_use_releases),
         static_cast<unsigned long long>(t.oom_iosurf_purges),
         static_cast<unsigned long long>(t.ycbcr_cache_hits),
-        static_cast<unsigned long long>(t.ycbcr_conv_us));
+        static_cast<unsigned long long>(t.ycbcr_conv_us),
+        static_cast<unsigned long long>(t.small_buf_slab_hits),
+        static_cast<unsigned long long>(t.small_buf_slab_reuses),
+        static_cast<unsigned long long>(t.small_buf_slab_allocs));
     return (n > 0) ? static_cast<size_t>(n) : 0u;
 }

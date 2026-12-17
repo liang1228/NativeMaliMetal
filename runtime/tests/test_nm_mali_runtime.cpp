@@ -177,7 +177,7 @@ public:
             return false;
         }
         if (batch.intra_flush_count > 0u &&
-            decoded.find("FLUSH_CACHE2.clean_invalidate_l2.clean_invalidate_lsc.invalidate_other") == std::string::npos) {
+            decoded.find("FLUSH_CACHE2.nop_l2.clean_invalidate_lsc.invalidate_other") == std::string::npos) {
             err = label + ": missing intra-batch FLUSH_CACHE2 in batch pandecode";
             return false;
         }

@@ -2,7 +2,7 @@
 
 > **Language**: 简体中文 | [English](en/README.md)
 
-面向 ARM **Immortalis-G925 MC16**（Mali Valhall / CSF `PAN_ARCH=13`，`GPU_ID=0xd8300015`，小米玄戒 XRING O1）的原生 Darwin `arm64e` Metal V2 图形驱动与着色器编译栈（`NativeMaliMetalV2.bundle`），零运行时 Vulkan / `metal2vulkan` / `libLLVM` 依赖，已折叠合并 `v3.2` 全量通用性能优化。
+面向 ARM **Immortalis-G925 MC16**（Mali Valhall / CSF `PAN_ARCH=13`，`GPU_ID=0xd8300015`，小米玄戒 XRING O1）的原生 Darwin `arm64e` Metal V2 图形驱动与着色器编译栈（`NativeMaliMetalV2.bundle`），零运行时 Vulkan / `metal2vulkan` / `libLLVM` 依赖，已折叠合并 `v3.2` 与 `Wave 2.9q..3.0h` 通用性能优化（360° 竖屏旋转修复、P1-1..P1-4 流畅度优化、Defect A2 队列同步、M1/M2 防闪屏、1 MiB WC 小缓冲 slab 子分配器与 CB 热路径优化）。
 
 ## 架构分层
 
@@ -42,7 +42,7 @@ export MESA_BUILD_DIR=/path/to/mesa-host-asserts
 python3 -B tools/run_host_tdd.py
 ```
 
-单测自动校验 7 项核心套件（`test_mali_air_to_valhall`、`test_nm_valhall_cache`、`test_csf_mali_v13`、`test_nm_mali_runtime`、`test_snapopt_unit`、`test_metal_opt_v2`、`test_metal_opt_v32`），并断言每个测试产物含 `__assert_fail` 且 `ldd` 零 Vulkan/PanVK/`metal2vulkan`/`libLLVM` 动态依赖。
+单测自动校验 11 项核心与回归套件（`test_mali_air_to_valhall`、`test_nm_valhall_cache`、`test_csf_mali_v13`、`test_nm_mali_runtime`、`test_snapopt_unit`、`test_metal_opt_v2`、`test_metal_opt_v32`、`test_wave29q_mali_portrait`、`test_wave30c_metal_smooth`、`test_wave30e_metal_queue_sync`、`test_wave30h_metal_opt`），并断言每个测试产物含 `__assert_fail` 且 `ldd` 零 Vulkan/PanVK/`metal2vulkan`/`libLLVM` 动态依赖。
 
 ## 关联仓库
 

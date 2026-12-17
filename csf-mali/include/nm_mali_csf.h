@@ -1078,6 +1078,10 @@ void nm_mali_csf_unpack_bgr10_xr(uint32_t packed, float *out_r, float *out_g, fl
 uint64_t nm_mali_csf_pack_bgra10_xr(float r, float g, float b, float a);
 void nm_mali_csf_unpack_bgra10_xr(uint64_t packed, float *out_r, float *out_g, float *out_b, float *out_a);
 
+/* Wave 3.0c P1-4: Intra-batch L2 flush mode control (-1 = NM_MALI_INTRA_L2_FLUSH env,
+ * 0 = PanVK GPU->GPU L2=NONE + LSC=CLEAN_AND_INV + OTHER=INV, 1 = full L2=CLEAN_AND_INV). */
+void nm_mali_csf_set_intra_l2_flush_override(int mode);
+
 #ifdef __cplusplus
 }
 #endif

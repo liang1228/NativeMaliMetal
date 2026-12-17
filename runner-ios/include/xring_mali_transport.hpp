@@ -406,7 +406,11 @@ public:
         return call(XRING_MALI_METHOD_BO_CPU_SYNC, &req, sizeof(req), nullptr, nullptr) == KERN_SUCCESS;
     }
 
-    bool import_bo(void *user_va, uint64_t bytes, bool read_only, XringMaliBo &out) {
+    /* Wave 3.0c P1-1: opt-in KMD BO_IMPORT flag when userspace tracks IOSurfaceGetSeed() */
+    static constexpr uint32_t kXringMaliBoFlagSeedTracked = (1u << 4);
+
+    bool import_bo(void *user_va, uint64_t bytes, bool read_only, XringMaliBo &out,
+                   bool seed_tracked = false) {
         out = {};
         const uint64_t uva = reinterpret_cast<uint64_t>(user_va);
         if (conn_ == 0 || !user_va || bytes == 0u || (uva & 4095ULL) != 0ULL || (bytes & 4095ULL) != 0ULL) {
@@ -415,7 +419,8 @@ public:
         XringMaliAbiBoImport req{};
         req.user_va = uva;
         req.bytes = bytes;
-        req.flags = XRING_MALI_BO_FLAG_HOST_IMPORTED;
+        req.flags = XRING_MALI_BO_FLAG_HOST_IMPORTED |
+                    (seed_tracked ? kXringMaliBoFlagSeedTracked : 0u);
         req.reserved = 0u;
         XringMaliAbiBoAllocReply rep{};
         size_t rep_sz = sizeof(rep);

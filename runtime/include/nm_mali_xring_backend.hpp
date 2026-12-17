@@ -144,9 +144,9 @@ public:
                     req_bytes = bucket;
                 }
             } else if (!executable && req_bytes <= kLargePoolMaxBoBytes && !large_bo_pool_.empty()) {
-                /* Wave 2.5b (v3.1): Best-fit recycle for 4 MiB < size <= 32 MiB (<= 12.5% slack).
+                /* Wave 3.0c P1-3: Best-fit recycle for 4 MiB < size <= 32 MiB (<= 25% slack).
                  * Eliminates kernel BO_ALLOC/SMMU churn on 1080p/2K/3.2K textures & RTs across ALL apps! */
-                const uint64_t max_ok = req_bytes + (req_bytes >> 3u);
+                const uint64_t max_ok = req_bytes + (req_bytes >> 2u);
                 size_t best_idx = large_bo_pool_.size();
                 uint64_t best_sz = UINT64_MAX;
                 for (size_t i = 0u; i < large_bo_pool_.size(); ++i) {
@@ -225,13 +225,18 @@ public:
     }
 
     bool import_host_bo(void *user_ptr, uint64_t size, bool read_only, NmGpuAllocation &out) override {
+        return import_host_bo_ex(user_ptr, size, read_only, false, out);
+    }
+
+    bool import_host_bo_ex(void *user_ptr, uint64_t size, bool read_only,
+                           bool seed_tracked, NmGpuAllocation &out) override {
         const uint64_t tw0 = now_us();
         std::lock_guard<std::mutex> lk(bo_mu_);
         const uint64_t t0 = now_us();
         prof_lock_wait_us_.fetch_add(t0 - tw0, std::memory_order_relaxed);
         if (!opened_.load(std::memory_order_acquire)) return false;
         ios::XringMaliBo xbo{};
-        const bool ok = transport_.import_bo(user_ptr, size, read_only, xbo);
+        const bool ok = transport_.import_bo(user_ptr, size, read_only, xbo, seed_tracked);
         prof_imp_cnt_.fetch_add(1u, std::memory_order_relaxed);
         prof_imp_us_.fetch_add(now_us() - t0, std::memory_order_relaxed);
         if (!ok) {
@@ -481,9 +486,10 @@ private:
     std::atomic<uint64_t> prof_sync_cnt_{0u};
     std::atomic<uint64_t> prof_sync_us_{0u};
     std::atomic<uint64_t> prof_pool_hits_{0u};
-    static constexpr uint64_t kLargePoolMaxBoBytes    = 32ULL * 1024ULL * 1024ULL;
-    static constexpr uint64_t kLargePoolMaxTotalBytes = 96ULL * 1024ULL * 1024ULL;
-    static constexpr size_t   kLargePoolMaxEntries    = 6u;
+    /* Wave 3.0h: Expanded large-BO pool (48 MiB single / 160 MiB cap, 100% OOM-drained on pressure) */
+    static constexpr uint64_t kLargePoolMaxBoBytes    = 48ULL * 1024ULL * 1024ULL;
+    static constexpr uint64_t kLargePoolMaxTotalBytes = 160ULL * 1024ULL * 1024ULL;
+    static constexpr size_t   kLargePoolMaxEntries    = 12u;
     std::array<std::vector<NmGpuAllocation>, kPoolBucketCount> bo_buckets_;
     size_t bo_pool_entries_ = 0u;
     uint64_t bo_pool_bytes_ = 0u;

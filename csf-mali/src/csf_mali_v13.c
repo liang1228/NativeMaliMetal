@@ -509,8 +509,8 @@ void nm_mali_arena_reset(NmMaliGpuArena *arena) {
     arena->dirty_end = 0u;
 }
 
-int32_t nm_mali_arena_alloc(NmMaliGpuArena *arena, uint64_t size, uint64_t align,
-                            void **out_cpu, uint64_t *out_gpu_va) {
+static int32_t nm_mali_arena_alloc_impl(NmMaliGpuArena *arena, uint64_t size, uint64_t align,
+                                        bool zero_init, void **out_cpu, uint64_t *out_gpu_va) {
     if (!arena || !arena->cpu_base || size == 0u || !is_pow2_u64(align)) {
         return NM_MALI_CSF_ERR_INVALID_ARG;
     }
@@ -521,7 +521,9 @@ int32_t nm_mali_arena_alloc(NmMaliGpuArena *arena, uint64_t size, uint64_t align
         return NM_MALI_CSF_ERR_OOM;
     }
     void *ptr = arena->cpu_base + off;
-    memset(ptr, 0, (size_t)size);
+    if (zero_init) {
+        memset(ptr, 0, (size_t)size);
+    }
     arena->used = off + size;
     if (off < arena->dirty_start) arena->dirty_start = off;
     if (arena->used > arena->dirty_end) arena->dirty_end = arena->used;
@@ -530,12 +532,18 @@ int32_t nm_mali_arena_alloc(NmMaliGpuArena *arena, uint64_t size, uint64_t align
     return NM_MALI_CSF_OK;
 }
 
+int32_t nm_mali_arena_alloc(NmMaliGpuArena *arena, uint64_t size, uint64_t align,
+                            void **out_cpu, uint64_t *out_gpu_va) {
+    return nm_mali_arena_alloc_impl(arena, size, align, true, out_cpu, out_gpu_va);
+}
+
 int32_t nm_mali_arena_upload(NmMaliGpuArena *arena, const void *src, uint64_t size,
                              uint64_t align, uint64_t *out_gpu_va) {
     if (!src || !out_gpu_va) return NM_MALI_CSF_ERR_INVALID_ARG;
     void *dst = NULL;
     uint64_t va = 0;
-    int32_t rc = nm_mali_arena_alloc(arena, size, align, &dst, &va);
+    /* Wave 3.0c P1-2: skip redundant memset(0) because memcpy overwrites 100% of [off, off + size). */
+    int32_t rc = nm_mali_arena_alloc_impl(arena, size, align, false, &dst, &va);
     if (rc != NM_MALI_CSF_OK) return rc;
     memcpy(dst, src, (size_t)size);
     *out_gpu_va = va;
@@ -4880,6 +4888,7 @@ static int32_t emit_render_pass_vt_into_cs(NmMaliGpuArena *arena,
     return NM_MALI_CSF_OK;
 }
 
+static void emit_host_visible_cache_flush(struct cs_builder *b);
 static void emit_intra_batch_cache_flush(struct cs_builder *b);
 
 static void emit_render_pass_frag_into_cs(const NmPreparedRenderPass *prep,
@@ -4930,15 +4939,58 @@ static void emit_render_pass_frag_into_cs(const NmPreparedRenderPass *prep,
 
     /* Flush LSC/L2 so hardware OQ accumulations are visible in DRAM for COHERENCY_NONE CPU readback. */
     if (prep->oq_clear_count > 0u) {
-        emit_intra_batch_cache_flush(fb_cs);
+        emit_host_visible_cache_flush(fb_cs);
     }
 }
 
-static void emit_intra_batch_cache_flush(struct cs_builder *b) {
+static int g_nm_intra_l2_flush_override = -1;
+static int g_nm_intra_l2_flush_env_cached = -1;
+
+void nm_mali_csf_set_intra_l2_flush_override(int mode) {
+    __atomic_store_n(&g_nm_intra_l2_flush_override, mode, __ATOMIC_RELEASE);
+    if (mode < 0) {
+        __atomic_store_n(&g_nm_intra_l2_flush_env_cached, -1, __ATOMIC_RELEASE);
+    }
+}
+
+static bool nm_mali_intra_l2_flush_enabled(void) {
+    const int ov = __atomic_load_n(&g_nm_intra_l2_flush_override, __ATOMIC_ACQUIRE);
+    if (ov >= 0) return ov != 0;
+    int cached = __atomic_load_n(&g_nm_intra_l2_flush_env_cached, __ATOMIC_ACQUIRE);
+    if (cached < 0) {
+        const char *env = getenv("NM_MALI_INTRA_L2_FLUSH");
+        cached = (env && env[0] == '1') ? 1 : 0;
+        __atomic_store_n(&g_nm_intra_l2_flush_env_cached, cached, __ATOMIC_RELEASE);
+    }
+    return cached != 0;
+}
+
+static void emit_host_visible_cache_flush(struct cs_builder *b) {
     struct cs_index flush_id_reg = cs_reg32(b, 64);
     cs_move32_to(b, flush_id_reg, 0u);
     cs_flush_caches(b,
                     MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                    MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
+                    MALI_CS_OTHER_FLUSH_MODE_INVALIDATE,
+                    flush_id_reg,
+                    cs_defer(0u, NM_SB_DEFERRED_FLUSH));
+    cs_wait_slot(b, NM_SB_DEFERRED_FLUSH);
+}
+
+/* Wave 3.0c P1-4 (official Mesa PanVK panvk_vX_cmd_buffer.c:345-391):
+ * Unified L2 is coherent across all Valhall v13 GPU cores/tiler/tilebuffer; intra-batch
+ * GPU->GPU barriers flush LSC + invalidate RO L1 caches (OTHER) while keeping the 4 MB L2 hot.
+ * Escape hatch: NM_MALI_INTRA_L2_FLUSH=1 restores full L2 CLEAN_AND_INVALIDATE.
+ * Host visibility at batch end remains guaranteed by KMD pre/post-submit L2+LSC flushes. */
+static void emit_intra_batch_cache_flush(struct cs_builder *b) {
+    if (nm_mali_intra_l2_flush_enabled()) {
+        emit_host_visible_cache_flush(b);
+        return;
+    }
+    struct cs_index flush_id_reg = cs_reg32(b, 64);
+    cs_move32_to(b, flush_id_reg, 0u);
+    cs_flush_caches(b,
+                    MALI_CS_FLUSH_MODE_NONE,
                     MALI_CS_FLUSH_MODE_CLEAN_AND_INVALIDATE,
                     MALI_CS_OTHER_FLUSH_MODE_INVALIDATE,
                     flush_id_reg,
